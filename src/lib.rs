@@ -4,6 +4,9 @@
 //! goes, with exactly the error semantics of [`core::str::from_utf8`]
 //! (`valid_up_to` / `error_len`, maximal-subpart error lengths).
 //!
+//! [`validate`] and [`validate_with`] expose validation without UTF-32 output;
+//! they return a borrowed `&str` with the same error semantics.
+//!
 //! # Implementations
 //!
 //! | [`Level`] | CPU features | Notes |
@@ -124,6 +127,50 @@ impl core::fmt::Display for Utf32Error {
 
 #[cfg(feature = "std")]
 impl std::error::Error for Utf32Error {}
+
+/// Validation error with [`core::str::Utf8Error`] semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Utf8Error {
+    /// Number of bytes of `src` that were valid before the error.
+    valid_up_to: usize,
+    /// Length of the maximal invalid subpart, or `None` for a truncated sequence.
+    error_len: Option<u8>,
+}
+
+impl Utf8Error {
+    /// Number of bytes of `src` that were valid before the error.
+    #[inline]
+    pub fn valid_up_to(&self) -> usize {
+        self.valid_up_to
+    }
+
+    /// Length of the maximal invalid subpart, or `None` if `src` ends with a
+    /// valid but truncated sequence.
+    #[inline]
+    pub fn error_len(&self) -> Option<usize> {
+        self.error_len.map(|n| n as usize)
+    }
+}
+
+impl core::fmt::Display for Utf8Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.error_len {
+            Some(n) => write!(
+                f,
+                "invalid utf-8 sequence of {} bytes from index {}",
+                n, self.valid_up_to
+            ),
+            None => write!(
+                f,
+                "incomplete utf-8 byte sequence from index {}",
+                self.valid_up_to
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for Utf8Error {}
 
 /// Implementation level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -339,6 +386,37 @@ fn active_kernel() -> Kernel {
     let k = active_level().kernel();
     KERNEL.store(k as *mut (), Ordering::Relaxed);
     k
+}
+
+/// Validate `src` and return it as `&str` without allocating or writing output.
+///
+/// Errors have exactly [`core::str::from_utf8`] semantics.
+///
+/// ```
+/// let text = utf8_to_utf32::validate("héllo ─ 中".as_bytes()).unwrap();
+/// assert_eq!(text, "héllo ─ 中");
+/// ```
+#[inline]
+pub fn validate(src: &[u8]) -> Result<&str, Utf8Error> {
+    validate_with(active_level(), src)
+}
+
+/// [`validate`] at an explicit level.
+///
+/// Validation currently uses the scalar decoder for every supported level.
+///
+/// # Panics
+///
+/// If `level` is not supported.
+pub fn validate_with(level: Level, src: &[u8]) -> Result<&str, Utf8Error> {
+    assert!(
+        level.is_supported(),
+        "level {:?} is not supported on this CPU",
+        level
+    );
+    scalar::validate(src)?;
+    // SAFETY: `scalar::validate` checked every sequence with the UTF-8 range rules.
+    Ok(unsafe { core::str::from_utf8_unchecked(src) })
 }
 
 /// Converts UTF-8 `src` to UTF-32 in `dst`, returning the number of code points written.

@@ -23,6 +23,7 @@ flowchart TB
 
     subgraph api["public API (src/lib.rs)"]
         direction LR
+        validate["validate / validate_with<br/>borrowed &str, std errors"]:::teal
         strict["utf8_to_utf32<br/>strict, std errors"]:::teal
         lossy["utf8_to_utf32_lossy[_into]<br/>U+FFFD or raw C1"]:::teal
         dec["Decoder / Pieces<br/>Ascii, Wide, Invalid, Incomplete"]:::teal
@@ -40,6 +41,7 @@ flowchart TB
         sc["scalar.rs<br/>portable, exact errors"]:::grey
     end
 
+    validate --> sc
     strict --> disp
     lossy --> disp
     dec --> disp
@@ -56,7 +58,7 @@ flowchart TB
     wasm -. "tails, bad blocks" .-> sc
 ```
 
-Every public function ends up in one *kernel*, a function of this shape:
+Every conversion function ends up in one *kernel*, a function of this shape:
 
 ```rust
 type Kernel = unsafe fn(&[u8], *mut u32, Mode) -> Result<usize, Utf32Error>;
@@ -68,6 +70,12 @@ The third argument is the *mode*: `Mode::Strict` returns the first error,
 The mode only matters when an error is met, and errors are always resolved by
 the scalar code, so the SIMD kernels do not need to know about it beyond
 passing it on.
+
+`validate` and `validate_with` do not call a `Kernel`; they walk `scalar::decode_one` and skip
+ASCII runs with `scalar::ascii_len`, returning a borrowed `&str` without output or allocation.
+Every level currently uses this scalar walk after `validate_with` checks support. A no-output
+SIMD validator needs a separate path because conversion kernels require a `src.len()`-element
+destination and write whole vectors.
 
 ## Dispatch
 
@@ -140,10 +148,11 @@ Three rules hold for all of them:
 | Function | Role |
 |---|---|
 | `decode_one` | Decodes one non-ASCII character. Returns the code point and length, or `Err(Some(n))` for an invalid subpart of `n` bytes, or `Err(None)` for a valid but truncated tail. The range checks after `E0`, `ED`, `F0` and `F4` live here. |
+| `validate` | Validates without output for the public validation API, skipping ASCII runs and reporting errors through `decode_one`. |
 | `run` | Decodes characters from `i` until `i >= until`, widening 8 ASCII bytes at a time. Stops with the exact error. |
 | `step` | Resolves a decode error: strict returns it, lossy modes write U+FFFD (or the raw C1 byte) and return the position after the invalid subpart. Inlined into its callers — an outlined helper here made the per-error cost depend on register allocation around the call. |
 | `finish` | The scalar tail loop used when a kernel runs out of blocks. |
-| `ascii_len` | Length of the leading ASCII run, used by the `Decoder`. |
+| `ascii_len` | Length of the leading ASCII run, used by the `Decoder` and validation. |
 
 A kernel calls `step(run(src, i, end, dst, o), ..)` whenever it gives up on
 SIMD, and carries on from the position and output index it returns.
@@ -200,8 +209,8 @@ and are design decisions rather than fixes to this loop.
 
 | Path | What it covers |
 |---|---|
-| `tests/conformance.rs` | Every supported level against `core::str::from_utf8`, `utf8_chunks` and the lossy modes, on random and structured inputs, with block-boundary sweeps. |
-| `tests/exhaustive.rs` | Every 3-byte combination at several offsets, and sampled 4-byte tails, against `std`. It runs every supported level, and is the check to run after touching any validator. |
+| `tests/conformance.rs` | Every supported level's conversion and validation APIs against `core::str::from_utf8`, `utf8_chunks` and the lossy modes, on random and structured inputs, with block-boundary sweeps. |
+| `tests/exhaustive.rs` | Every 3-byte combination at several offsets, and sampled 4-byte tails, against `std` for conversion and validation. It runs every supported level, and is the check to run after touching any validator. |
 | `bench/` | `utf32-bench` compares all levels with simdutf (C++), simdutf8 and `std`. `bench/results/` keeps the output per machine. |
 
 VSX is gated behind the `vsx` Cargo feature and needs a nightly toolchain and

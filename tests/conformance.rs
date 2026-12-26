@@ -103,10 +103,32 @@ fn reference_lossy(s: &[u8], c1: bool) -> Vec<u32> {
 }
 
 fn check(level: Level, s: &[u8]) {
+    let expected = std::str::from_utf8(s);
+    match (&expected, &validate_with(level, s)) {
+        (Ok(expected), Ok(actual)) => {
+            assert_eq!(actual, expected, "{level:?} validate on {s:02x?}");
+        }
+        (Err(expected), Err(actual)) => {
+            assert_eq!(
+                actual.valid_up_to(),
+                expected.valid_up_to(),
+                "{level:?} validate valid_up_to on {s:02x?}"
+            );
+            assert_eq!(
+                actual.error_len(),
+                expected.error_len(),
+                "{level:?} validate error_len on {s:02x?}"
+            );
+        }
+        (expected, actual) => {
+            panic!("{level:?} validate mismatch {expected:?} vs {actual:?} on {s:02x?}")
+        }
+    }
+
     // strict
     let mut dst = vec![MaybeUninit::<u32>::uninit(); s.len()];
     let got = utf8_to_utf32_with(level, s, &mut dst);
-    match std::str::from_utf8(s) {
+    match expected {
         Ok(st) => {
             let exp: Vec<u32> = st.chars().map(|c| c as u32).collect();
             let n =

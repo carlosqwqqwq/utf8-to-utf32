@@ -1,6 +1,6 @@
 //! Portable scalar decoder; exact std error semantics.
 
-use crate::{Mode, Utf32Error};
+use crate::{Mode, Utf32Error, Utf8Error};
 
 /// Decode one non-ASCII sequence starting at `i`.
 /// Ok((code point, length)) or Err(error_len) with `None` = truncated at end.
@@ -66,6 +66,28 @@ pub(crate) fn decode_one(src: &[u8], i: usize) -> Result<(u32, usize), Option<u8
         }
         _ => Err(Some(1)),
     }
+}
+
+/// Validate without producing output, using `core::str` error semantics.
+pub(crate) fn validate(src: &[u8]) -> Result<(), Utf8Error> {
+    let mut i = 0;
+    while i < src.len() {
+        // SAFETY: `ascii_len` reads only within the supplied slice.
+        i += unsafe { ascii_len(&src[i..]) };
+        if i == src.len() {
+            break;
+        }
+        match decode_one(src, i) {
+            Ok((_, n)) => i += n,
+            Err(error_len) => {
+                return Err(Utf8Error {
+                    valid_up_to: i,
+                    error_len,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Decode chars starting at `i` until `i >= until` (stops on a char boundary).
@@ -172,7 +194,6 @@ pub(crate) unsafe fn convert(src: &[u8], dst: *mut u32, mode: Mode) -> Result<us
     finish(src, 0, dst, 0, mode)
 }
 
-#[cfg_attr(not(feature = "alloc"), allow(dead_code))]
 pub(crate) unsafe fn ascii_len(src: &[u8]) -> usize {
     let mut i = 0;
     let p = src.as_ptr();

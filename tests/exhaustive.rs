@@ -1,4 +1,4 @@
-//! Exhaustive checks of the SIMD validators against `core::str::from_utf8`.
+//! Exhaustive checks of the conversion and validation APIs against `core::str::from_utf8`.
 //! Every 1..=3-byte combination is placed at several offsets of a buffer long
 //! enough to take the SIMD path; 4-byte leads get sampled tails.
 use std::mem::MaybeUninit;
@@ -9,8 +9,18 @@ use utf8_to_utf32::*;
 const BUF: usize = 96;
 
 fn check(level: Level, buf: &[u8], dst: &mut [MaybeUninit<u32>]) {
+    let expected = std::str::from_utf8(buf);
+    match (&expected, &validate_with(level, buf)) {
+        (Ok(expected), Ok(actual)) => assert_eq!(actual, expected, "{buf:02x?}"),
+        (Err(expected), Err(actual)) => {
+            assert_eq!(actual.valid_up_to(), expected.valid_up_to(), "{buf:02x?}");
+            assert_eq!(actual.error_len(), expected.error_len(), "{buf:02x?}");
+        }
+        (a, b) => panic!("validation mismatch {a:?} vs {b:?} on {buf:02x?}"),
+    }
+
     let got = utf8_to_utf32_with(level, buf, dst);
-    match (std::str::from_utf8(buf), got) {
+    match (expected, got) {
         (Ok(s), Ok(n)) => {
             assert_eq!(n, s.chars().count(), "{buf:02x?}");
             for (k, c) in s.chars().enumerate() {
