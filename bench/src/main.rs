@@ -46,6 +46,19 @@ fn chk(s: &[u8], out: &mut Vec<u32>) -> usize {
     out.len()
 }
 
+#[cfg(feature = "simdutf")]
+fn sd_validate(s: &[u8], _out: &mut Vec<u32>) -> usize {
+    (simdutf::validate_utf8_with_errors(s).error == simdutf::ErrorCode::Success) as usize
+}
+
+fn std_validate(s: &[u8], _out: &mut Vec<u32>) -> usize {
+    std::str::from_utf8(s).is_ok() as usize
+}
+
+fn s8_validate(s: &[u8], _out: &mut Vec<u32>) -> usize {
+    simdutf8::basic::from_utf8(s).is_ok() as usize
+}
+
 fn median_gbs(data: &[u8], f: &mut F) -> f64 {
     for _ in 0..10 {
         black_box(f(data));
@@ -77,10 +90,23 @@ fn rows(clean: bool) -> Vec<(String, F)> {
         vecrow!("simdutf C++ (strict)", sd);
         vecrow!("simdutf8 + chars", s8);
         vecrow!("std from_utf8 + chars", stdc);
+        // Validation returns at the first error, so these throughput rows require clean input.
+        #[cfg(feature = "simdutf")]
+        vecrow!("simdutf C++ validate", sd_validate);
+        vecrow!("simdutf8 validate", s8_validate);
+        vecrow!("std validate", std_validate);
+        r.push((
+            "ours dispatch validate".to_string(),
+            Box::new(|s: &[u8]| utf32::validate(s).is_ok() as usize),
+        ));
     }
     vecrow!("utf8_chunks + chars (C1)", chk);
     for l in Level::supported() {
         if clean {
+            r.push((
+                format!("ours {} validate", l.name()),
+                Box::new(move |s: &[u8]| utf32::validate_with(l, s).is_ok() as usize),
+            ));
             let mut dst: Vec<MaybeUninit<u32>> = vec![MaybeUninit::uninit(); 4 << 20];
             r.push((
                 format!("ours {} slice fn", l.name()),

@@ -90,6 +90,15 @@ pub(crate) fn validate(src: &[u8]) -> Result<(), Utf8Error> {
     Ok(())
 }
 
+/// Validate `src[start..]` and make error positions absolute within `src`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn validate_from(src: &[u8], start: usize) -> Result<(), Utf8Error> {
+    validate(&src[start..]).map_err(|e| Utf8Error {
+        valid_up_to: start + e.valid_up_to,
+        error_len: e.error_len,
+    })
+}
+
 /// Decode chars starting at `i` until `i >= until` (stops on a char boundary).
 /// Safety: `dst` valid for `src.len()` writes and `o <= i`.
 #[inline(always)]

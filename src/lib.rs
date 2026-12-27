@@ -314,6 +314,21 @@ impl Level {
         }
     }
 
+    fn validate_kernel(self) -> ValidateKernel {
+        assert!(
+            self.is_supported(),
+            "level {:?} is not supported on this CPU",
+            self
+        );
+        match self {
+            Level::Scalar => scalar::validate,
+            #[cfg(target_arch = "aarch64")]
+            Level::Neon => aarch64::validate_neon,
+            #[allow(unreachable_patterns)]
+            _ => scalar::validate,
+        }
+    }
+
     #[cfg(feature = "alloc")]
     fn ascii_len(self) -> AsciiLen {
         match self {
@@ -350,11 +365,14 @@ pub(crate) enum Mode {
 
 /// Safety: `dst` must be valid for writes of `src.len()` u32s.
 type Kernel = unsafe fn(&[u8], *mut u32, Mode) -> Result<usize, Utf32Error>;
+/// Contract: returns Ok only when the entire slice is valid UTF-8.
+type ValidateKernel = fn(&[u8]) -> Result<(), Utf8Error>;
 #[cfg(feature = "alloc")]
 type AsciiLen = unsafe fn(&[u8]) -> usize;
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 static KERNEL: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static VALIDATE_KERNEL: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Level used by the functions without an explicit level: with `std`, the
 /// `UTF32_LEVEL` environment variable if set and supported, else
@@ -388,6 +406,36 @@ fn active_kernel() -> Kernel {
     k
 }
 
+#[inline]
+fn active_validate_kernel() -> ValidateKernel {
+    let p = VALIDATE_KERNEL.load(Ordering::Relaxed);
+    if !p.is_null() {
+        // SAFETY: `VALIDATE_KERNEL` only ever stores a `ValidateKernel` fn pointer.
+        return unsafe { core::mem::transmute::<*mut (), ValidateKernel>(p) };
+    }
+    let k = active_level().validate_kernel();
+    VALIDATE_KERNEL.store(k as *mut (), Ordering::Relaxed);
+    k
+}
+
+#[inline]
+fn run_validator(kernel: ValidateKernel, src: &[u8]) -> Result<&str, Utf8Error> {
+    kernel(src)?;
+    // SAFETY: `kernel` returns Ok only after validating the entire slice as UTF-8.
+    Ok(unsafe { core::str::from_utf8_unchecked(src) })
+}
+
+#[cfg(target_arch = "aarch64")]
+const VALIDATE_DIRECT_SCALAR_BELOW: usize = 64;
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn run_scalar_validator(src: &[u8]) -> Result<&str, Utf8Error> {
+    scalar::validate(src)?;
+    // SAFETY: `scalar::validate` checked the entire slice as UTF-8.
+    Ok(unsafe { core::str::from_utf8_unchecked(src) })
+}
+
 /// Validate `src` and return it as `&str` without allocating or writing output.
 ///
 /// Errors have exactly [`core::str::from_utf8`] semantics.
@@ -398,25 +446,31 @@ fn active_kernel() -> Kernel {
 /// ```
 #[inline]
 pub fn validate(src: &[u8]) -> Result<&str, Utf8Error> {
-    validate_with(active_level(), src)
+    #[cfg(target_arch = "aarch64")]
+    if src.len() < VALIDATE_DIRECT_SCALAR_BELOW {
+        return run_scalar_validator(src);
+    }
+    run_validator(active_validate_kernel(), src)
 }
 
 /// [`validate`] at an explicit level.
 ///
-/// Validation currently uses the scalar decoder for every supported level.
+/// Levels without a SIMD validator use the scalar decoder.
 ///
 /// # Panics
 ///
 /// If `level` is not supported.
 pub fn validate_with(level: Level, src: &[u8]) -> Result<&str, Utf8Error> {
-    assert!(
-        level.is_supported(),
-        "level {:?} is not supported on this CPU",
-        level
-    );
-    scalar::validate(src)?;
-    // SAFETY: `scalar::validate` checked every sequence with the UTF-8 range rules.
-    Ok(unsafe { core::str::from_utf8_unchecked(src) })
+    #[cfg(target_arch = "aarch64")]
+    if src.len() < VALIDATE_DIRECT_SCALAR_BELOW {
+        assert!(
+            level.is_supported(),
+            "level {:?} is not supported on this CPU",
+            level
+        );
+        return run_scalar_validator(src);
+    }
+    run_validator(level.validate_kernel(), src)
 }
 
 /// Converts UTF-8 `src` to UTF-32 in `dst`, returning the number of code points written.

@@ -4,8 +4,9 @@
 use std::mem::MaybeUninit;
 use utf8_to_utf32::*;
 
-/// NEON and VSX enter their loop only while `i + 80 <= len`. Shorter buffers
-/// stay in the scalar tail and never touch the lookup tables.
+/// Conversion kernels need room for a block and decoder lookahead; NEON
+/// validation needs only its 64-byte block. This buffer exercises both before
+/// the scalar tail.
 const BUF: usize = 96;
 
 fn check(level: Level, buf: &[u8], dst: &mut [MaybeUninit<u32>]) {

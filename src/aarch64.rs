@@ -20,7 +20,7 @@
 #![cfg_attr(not(feature = "alloc"), allow(dead_code))]
 
 use crate::scalar;
-use crate::{Mode, Utf32Error};
+use crate::{Mode, Utf32Error, Utf8Error};
 use core::arch::aarch64::*;
 
 // ---- Keiser–Lemire validation tables -------------------------------------
@@ -453,6 +453,72 @@ pub(crate) unsafe fn convert_neon(
     mode: Mode,
 ) -> Result<usize, Utf32Error> {
     neon_impl(src, dst, mode)
+}
+
+/// Safety: all vector and scalar loads stay within `src`.
+#[target_feature(enable = "neon")]
+unsafe fn neon_validate_impl(src: &[u8]) -> Result<(), Utf8Error> {
+    let len = src.len();
+    let p = src.as_ptr();
+    let mut i = 0usize;
+    let tables = Tables {
+        b1h: vld1q_u8(B1_HIGH.as_ptr()),
+        b1l: vld1q_u8(B1_LOW.as_ptr()),
+        b2h: vld1q_u8(B2_HIGH.as_ptr()),
+    };
+    let z = vdupq_n_u8(0);
+    while i + 64 <= len {
+        let pi = p.add(i);
+        let a = [
+            vld1q_u8(pi),
+            vld1q_u8(pi.add(16)),
+            vld1q_u8(pi.add(32)),
+            vld1q_u8(pi.add(48)),
+        ];
+        let mx = vmaxvq_u8(vmaxq_u8(vmaxq_u8(a[0], a[1]), vmaxq_u8(a[2], a[3])));
+        if mx < 0x80 {
+            i += 64;
+            continue;
+        }
+
+        let e = if mx < 0xE0 {
+            [
+                validate::<false>(z, a[0], &tables),
+                validate::<false>(a[0], a[1], &tables),
+                validate::<false>(a[1], a[2], &tables),
+                validate::<false>(a[2], a[3], &tables),
+            ]
+        } else {
+            [
+                validate::<true>(z, a[0], &tables),
+                validate::<true>(a[0], a[1], &tables),
+                validate::<true>(a[1], a[2], &tables),
+                validate::<true>(a[2], a[3], &tables),
+            ]
+        };
+        let bad = vmaxvq_u8(vorrq_u8(vorrq_u8(e[0], e[1]), vorrq_u8(e[2], e[3]))) != 0;
+        if bad {
+            return scalar::validate_from(src, i);
+        }
+
+        // Does a character start in the last three bytes and run past the block?
+        let adv = if *pi.add(63) >= 0xC0 {
+            63
+        } else if *pi.add(62) >= 0xE0 {
+            62
+        } else if *pi.add(61) >= 0xF0 {
+            61
+        } else {
+            64
+        };
+        i += adv;
+    }
+    scalar::validate_from(src, i)
+}
+
+pub(crate) fn validate_neon(src: &[u8]) -> Result<(), Utf8Error> {
+    // SAFETY: `neon_validate_impl` keeps every load within `src`.
+    unsafe { neon_validate_impl(src) }
 }
 
 #[cfg(feature = "alloc")]

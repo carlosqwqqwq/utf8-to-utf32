@@ -1,7 +1,8 @@
 # aarch64: the NEON kernel
 
-`src/aarch64.rs` holds one kernel, `neon_impl`. It does not reuse the bitmask
-validator of the [x86 kernels](x86.md). NEON has no `movemask` and no
+`src/aarch64.rs` holds the conversion kernel `neon_impl` and the separate
+validation-only `neon_validate_impl`. The conversion kernel does not reuse the
+bitmask validator of the [x86 kernels](x86.md). NEON has no `movemask` and no
 `vpcompress`, so a design that builds half a dozen masks per block and
 compacts with a mask register would spend most of its time moving data
 between the vector and scalar units. This kernel keeps validation and
@@ -9,7 +10,7 @@ arithmetic in the vector domain and crosses to scalar once per block.
 
 ## Overview
 
-The input is processed in **64-byte blocks**. The loop runs while
+Conversion input is processed in **64-byte blocks**. The loop runs while
 `i + 80 <= len`: 64 bytes for the block and 16 for the lookahead of the
 decoders' shifted loads. What is left (at most 79 bytes) goes to the scalar
 tail.
@@ -108,6 +109,22 @@ Two points matter for correctness:
 
 `tests/exhaustive.rs` checks these tables against `std` for every
 3-byte combination at offsets that straddle the vector boundaries.
+
+### Validation-only entry point
+
+`validate_neon` reuses these tables and block checks without a destination,
+lead mask, compaction, or decoder lookahead. Its loop needs only 64 bytes per
+block, skips ASCII blocks without stores, and keeps the same 61-to-64-byte
+advance so every block starts on a character boundary. Public validation
+entries below 64 bytes bypass dispatch for a direct scalar call.
+
+A bad block or the final tail calls `scalar::validate_from` from the block
+start and rebases `valid_up_to` to the full input. The whole block is checked
+before scalar resolves the error, so errors near the start can cost more than
+the scalar walk; errors after a long valid prefix avoid that walk. Strict
+validation returns at the first error, so this path needs no error-backoff
+streak. The conformance suite covers bad blocks and retreated starts at
+several offsets; the exhaustive suite checks the lookup tables against `std`.
 
 ## The lead mask
 

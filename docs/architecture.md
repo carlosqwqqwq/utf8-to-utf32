@@ -30,6 +30,8 @@ flowchart TB
     end
 
     disp["Level + active_level()<br/>detect once, cache a fn pointer"]:::teal
+    vdisp["ValidateKernel dispatch<br/>separate cached fn pointer"]:::teal
+    neon_val["aarch64.rs<br/>NEON validation, no output"]:::green
 
     subgraph kern["kernels: unsafe fn(&[u8], *mut u32, mode) -> Result"]
         direction LR
@@ -41,7 +43,9 @@ flowchart TB
         sc["scalar.rs<br/>portable, exact errors"]:::grey
     end
 
-    validate --> sc
+    validate --> vdisp
+    vdisp --> neon_val
+    vdisp --> sc
     strict --> disp
     lossy --> disp
     dec --> disp
@@ -71,11 +75,12 @@ The mode only matters when an error is met, and errors are always resolved by
 the scalar code, so the SIMD kernels do not need to know about it beyond
 passing it on.
 
-`validate` and `validate_with` do not call a `Kernel`; they walk `scalar::decode_one` and skip
-ASCII runs with `scalar::ascii_len`, returning a borrowed `&str` without output or allocation.
-Every level currently uses this scalar walk after `validate_with` checks support. A no-output
-SIMD validator needs a separate path because conversion kernels require a `src.len()`-element
-destination and write whole vectors.
+`validate` and `validate_with` use a separate `ValidateKernel`, not the
+conversion `Kernel`. NEON reuses its block checks without output; other levels
+use the scalar walk. On aarch64, inputs below 64 bytes bypass dispatch for a
+direct scalar call. Bad blocks and tails use `scalar::validate_from` from the
+block boundary for absolute std error positions. Conversion kernels still
+require a `src.len()`-element destination and write whole vectors.
 
 ## Dispatch
 
@@ -85,15 +90,17 @@ compile-time target features without it (`Wasm` is compile-time only even with
 `std`: wasm has no runtime feature-detect macro, and the kernel module is
 cfg'd on `target_feature = "simd128"` so non-SIMD builds emit no SIMD code).
 `active_level()` picks the best
-supported level, or the one named by `UTF32_LEVEL`, and caches it. The kernel
-pointer is cached in an `AtomicPtr`, so the hot path is one relaxed load and
-one indirect call. The `*_with(Level, ..)` functions skip the cache and are
-what the tests and benchmarks use.
+supported level, or the one named by `UTF32_LEVEL`, and caches it. Conversion
+and validation function pointers have separate `AtomicPtr` caches, so those
+hot paths are one relaxed load and one indirect call. Aarch64 validation below
+64 bytes bypasses the cache for a direct scalar call. The `*_with(Level, ..)`
+functions skip those caches and are what the tests use; benchmarks cover both
+explicit levels and cached dispatch.
 
 ## What a kernel must do
 
-All kernels, whatever the architecture, follow the same contract and the
-same overall loop:
+All conversion kernels, whatever the architecture, follow the same contract
+and the same overall loop:
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif,system-ui,Segoe UI,Helvetica,Arial,sans-serif","primaryColor":"#5fafaf14","primaryBorderColor":"#5fafaf","primaryTextColor":"#5fafaf","lineColor":"#8a8a8a","textColor":"#8a8a8a","edgeLabelBackground":"transparent"}}}%%
@@ -149,6 +156,7 @@ Three rules hold for all of them:
 |---|---|
 | `decode_one` | Decodes one non-ASCII character. Returns the code point and length, or `Err(Some(n))` for an invalid subpart of `n` bytes, or `Err(None)` for a valid but truncated tail. The range checks after `E0`, `ED`, `F0` and `F4` live here. |
 | `validate` | Validates without output for the public validation API, skipping ASCII runs and reporting errors through `decode_one`. |
+| `validate_from` | On aarch64, validates a suffix and rebases `valid_up_to` to the full input for NEON bad-block and tail fallback. |
 | `run` | Decodes characters from `i` until `i >= until`, widening 8 ASCII bytes at a time. Stops with the exact error. |
 | `step` | Resolves a decode error: strict returns it, lossy modes write U+FFFD (or the raw C1 byte) and return the position after the invalid subpart. Inlined into its callers — an outlined helper here made the per-error cost depend on register allocation around the call. |
 | `finish` | The scalar tail loop used when a kernel runs out of blocks. |
@@ -211,7 +219,7 @@ and are design decisions rather than fixes to this loop.
 |---|---|
 | `tests/conformance.rs` | Every supported level's conversion and validation APIs against `core::str::from_utf8`, `utf8_chunks` and the lossy modes, on random and structured inputs, with block-boundary sweeps. |
 | `tests/exhaustive.rs` | Every 3-byte combination at several offsets, and sampled 4-byte tails, against `std` for conversion and validation. It runs every supported level, and is the check to run after touching any validator. |
-| `bench/` | `utf32-bench` compares all levels with simdutf (C++), simdutf8 and `std`. `bench/results/` keeps the output per machine. |
+| `bench/` | `utf32-bench` compares clean-input conversion and validation-only throughput for all levels with simdutf (C++), simdutf8 and `std`. `bench/results/` keeps the output per machine. |
 
 VSX is gated behind the `vsx` Cargo feature and needs a nightly toolchain and
 a POWER9 CPU; on POWER8 the level is unsupported and scalar runs instead. On

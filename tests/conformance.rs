@@ -387,5 +387,26 @@ fn dispatch_default() {
     let mut out = Vec::new();
     utf8_to_utf32_lossy_into(s.as_bytes(), &mut out, true);
     assert_eq!(out, s.chars().map(|c| c as u32).collect::<Vec<_>>());
+    assert_eq!(validate(s.as_bytes()).unwrap(), s);
+
+    let mut bad_block = vec![b'a'; 64];
+    bad_block[32] = 0xff;
+    let mut bad_tail = vec![b'a'; 64];
+    bad_tail.push(0xff);
+    for invalid in [&b"\xff"[..], &bad_block, &bad_tail] {
+        let expected = std::str::from_utf8(invalid).unwrap_err();
+        let actual = validate(invalid).unwrap_err();
+        assert_eq!(actual.valid_up_to(), expected.valid_up_to());
+        assert_eq!(actual.error_len(), expected.error_len());
+    }
     eprintln!("active level: {:?}", active_level());
+}
+
+#[test]
+fn validate_with_rejects_unsupported_level() {
+    let level = Level::ALL
+        .into_iter()
+        .find(|level| !level.is_supported())
+        .unwrap();
+    assert!(std::panic::catch_unwind(|| validate_with(level, b"")).is_err());
 }
