@@ -230,7 +230,12 @@ median of 7 per row; table is the median across processes). Raw logs:
 `/tmp/rvv-bench/` on the host. The patched binary predates the 35-byte
 direct-scalar threshold, which only affects inputs below 35 bytes; the
 ~1 MB rows below are unchanged by it, and conformance plus exhaustive
-were re-run green on hardware after the threshold.
+were re-run green on hardware after the threshold. A final re-run with
+the threshold binary (tree 51d2b08) on 2026-12-27 confirmed the table:
+two processes pinned to core 7 gave `ours rvv validate`
+2.51/0.40/0.39/0.39/0.38 GB/s, drift at or below 0.02 GB/s per row,
+within noise of the pre-threshold numbers. Raw logs: /tmp/rvv-final/ on
+the host.
 
 | GB/s | ascii | latin | cjk | box/mixed | emoji |
 |---|---|---|---|---|---|
@@ -246,11 +251,18 @@ guardrails between base and patched binaries are within 0.8% on every
 row.
 
 Sweep (external probe, median of 3 processes, ABBA order, pinned core 7;
-short-input rows predate the 35-byte threshold):
+pre-threshold rows in /tmp/rvv-bench/rvv-sweep-1..3, post-threshold
+re-run 2026-12-27 in /tmp/rvv-final/sweep-1..3):
 
-- Below 35 bytes the threshold now makes both levels the direct scalar
-  call; before it, inputs of 8-32 bytes paid the table setup and lost
-  0.59x-0.93x (ascii len=8: 62.5 -> 104.4 ns).
+- Below 35 bytes the threshold makes both levels the direct scalar call;
+  before it, inputs of 8-32 bytes paid the table setup and lost
+  0.59x-0.93x (ascii len=8: 62.5 -> 104.4 ns). The post-threshold re-run
+  measured 0.87x-0.98x (ascii len=8: 63.4 -> 72.4 ns), a constant ~8-10 ns
+  from `validate_with` checking `level.is_supported()` before the direct
+  scalar return while `riscv64::supported()` re-reads vlmax through
+  `vlen_bytes()` on every call; the default `validate()` guard has no
+  level check and is at parity by construction. Caching `supported()`
+  in a static would remove the residual.
 - 35-96 byte inputs win 1.4x-3.5x on non-ASCII classes; one-block ASCII
   loses a few percent to table setup.
 - Long valid inputs win 3.0x-6.8x.

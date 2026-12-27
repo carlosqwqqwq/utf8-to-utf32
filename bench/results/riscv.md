@@ -21,8 +21,12 @@ median of 7 per row; table is the median across processes). Raw logs:
 The patched binary predates the 35-byte direct-scalar threshold, which only
 affects inputs below 35 bytes; the ~1 MB rows are unchanged by it, and
 conformance 7/7 plus exhaustive 2/2 were re-run green on hardware after the
-threshold. A final benchmark re-run with the threshold binary waits on board
-availability (the board dropped off the network mid-run).
+threshold. A final re-run with the threshold binary (tree 51d2b08) on
+2026-12-27 confirmed this: two processes pinned to core 7 gave `ours rvv
+validate` 2.51/0.40/0.39/0.39/0.38 GB/s (ascii/latin/cjk/box/emoji) with
+run-to-run drift at or below 0.02 GB/s on every row, matching the table
+above within noise. Raw logs: /tmp/rvv-final/ on the host (bench-final-1..2,
+sweep-1..3).
 
 | GB/s (median of 4 processes) |     ascii |     latin |       cjk | box/mixed |     emoji |
 | ours scalar validate         |      0.64 |      0.16 |      0.08 |      0.19 |      0.17 |
@@ -41,11 +45,19 @@ groups; the 2x-5x validate ratios are far above that noise.
 
 Short-input and error-position sweep (external /tmp/rvv-validate-sweep
 probe, same pinning, median of 3 processes, ABBA order alternation;
-short-input rows predate the 35-byte threshold):
+pre-threshold rows in /tmp/rvv-bench/rvv-sweep-1..3, post-threshold
+re-run 2026-12-27 in /tmp/rvv-final/sweep-1..3):
 
-- Below 35 bytes the threshold now makes both levels the direct scalar
-  call; before it, inputs of 8-32 bytes paid the table setup and lost
+- Below 35 bytes the threshold makes both levels the direct scalar call;
+  before it, inputs of 8-32 bytes paid the table setup and lost
   0.59x-0.93x (ascii len=8: 62.5 -> 104.4 ns, mixed len=8: 61.3 -> 103.8 ns).
+  The post-threshold re-run measured 0.87x-0.98x on those rows (ascii
+  len=8: 63.4 -> 72.4 ns), a constant ~8-10 ns that is not the kernel:
+  `validate_with` checks `level.is_supported()` before returning the
+  direct scalar call, and `riscv64::supported()` re-reads vlmax through
+  `vlen_bytes()` on every call. The default `validate()` path has no
+  level check in its guard and is at parity by construction. Caching
+  `supported()` in a static would remove the residual.
 - 35-96 byte inputs win 1.4x-3.5x on non-ASCII classes; one-block ASCII
   loses a few percent to table setup (len=64: 145.0 -> 151.6 ns).
 - Long valid inputs win 3.0x (ascii 1 KiB) to 6.8x (latin 64 KiB).
