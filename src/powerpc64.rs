@@ -8,7 +8,7 @@
 #![cfg_attr(not(feature = "alloc"), allow(dead_code))]
 
 use crate::scalar;
-use crate::{Mode, Utf32Error};
+use crate::{Mode, Utf32Error, Utf8Error};
 use core::arch::powerpc64::*;
 use core::mem::transmute;
 
@@ -481,6 +481,82 @@ pub(crate) unsafe fn convert_vsx(
     mode: Mode,
 ) -> Result<usize, Utf32Error> {
     vsx_impl(src, dst, mode)
+}
+
+/// Safety: all vector and scalar loads stay within `src`.
+#[target_feature(enable = "vsx,power9-vector")]
+unsafe fn vsx_validate_impl(src: &[u8]) -> Result<(), Utf8Error> {
+    let len = src.len();
+    let p = src.as_ptr();
+    let mut i = 0usize;
+    let tables = Tables {
+        b1h: vec_xl(0, B1_HIGH.as_ptr()),
+        b1l: vec_xl(0, B1_LOW.as_ptr()),
+        b2h: vec_xl(0, B2_HIGH.as_ptr()),
+    };
+    let z: V8 = transmute([0u8; 16]);
+    let cdf = vec_splats(0xDFu8);
+    while i + 64 <= len {
+        let pi = p.add(i);
+        let a = [
+            vec_xl(0, pi),
+            vec_xl(16, pi),
+            vec_xl(32, pi),
+            vec_xl(48, pi),
+        ];
+        // Any byte >= 0x80 iff the OR of the block has the high bit set, so
+        // one compare-record replaces four.
+        let or4 = vec_or(vec_or(a[0], a[1]), vec_or(a[2], a[3]));
+        if all_below(or4, 0x80) {
+            i += 64;
+            continue;
+        }
+        // The OR-trick is invalid above 0x80 (0x80|0x60 == 0xE0): compare
+        // each vector against 0xDF, then OR the masks before one vec_any_ne.
+        let m: [V8; 4] = [
+            transmute::<vector_bool_char, V8>(vec_cmpgt(a[0], cdf)),
+            transmute::<vector_bool_char, V8>(vec_cmpgt(a[1], cdf)),
+            transmute::<vector_bool_char, V8>(vec_cmpgt(a[2], cdf)),
+            transmute::<vector_bool_char, V8>(vec_cmpgt(a[3], cdf)),
+        ];
+        let long = vec_any_ne(vec_or(vec_or(m[0], m[1]), vec_or(m[2], m[3])), z);
+        let e = if long {
+            [
+                validate::<true>(z, a[0], &tables),
+                validate::<true>(a[0], a[1], &tables),
+                validate::<true>(a[1], a[2], &tables),
+                validate::<true>(a[2], a[3], &tables),
+            ]
+        } else {
+            [
+                validate::<false>(z, a[0], &tables),
+                validate::<false>(a[0], a[1], &tables),
+                validate::<false>(a[1], a[2], &tables),
+                validate::<false>(a[2], a[3], &tables),
+            ]
+        };
+        if vec_any_ne(vec_or(vec_or(e[0], e[1]), vec_or(e[2], e[3])), z) {
+            return scalar::validate_from(src, i);
+        }
+
+        // Does a character start in the last three bytes and run past the block?
+        let adv = if *pi.add(63) >= 0xC0 {
+            63
+        } else if *pi.add(62) >= 0xE0 {
+            62
+        } else if *pi.add(61) >= 0xF0 {
+            61
+        } else {
+            64
+        };
+        i += adv;
+    }
+    scalar::validate_from(src, i)
+}
+
+pub(crate) fn validate_vsx(src: &[u8]) -> Result<(), Utf8Error> {
+    // SAFETY: `vsx_validate_impl` keeps every load within `src`.
+    unsafe { vsx_validate_impl(src) }
 }
 
 #[cfg(feature = "alloc")]

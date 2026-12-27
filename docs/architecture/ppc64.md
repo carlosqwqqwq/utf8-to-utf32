@@ -81,6 +81,53 @@ slower (latin 0.80 to 0.64 GB/s, `utf32-bench`, median of 7, `sol`).
 
 ![GB/s by implementation and input type on POWER9](../performance-ppc64.svg)
 
+## Validation only (2026-12-27)
+
+`validate_vsx` reuses the block checks without output: the same three
+`vec_perm` lookups per 16 bytes, the OR-before-`vec_any_ne` error test and
+the 63/62/61-byte advance cut, with no lead mask, no decode and no SWAR
+movemask. The ASCII fast path ORs the four vectors first (`all_below` on
+the OR is exact at the 0x80 threshold) and the `>= 0xE0` test compares
+each vector against 0xDF and ORs the masks, so each costs one
+compare-record instead of four. A bad block returns
+`scalar::validate_from(src, i)` from the block boundary; inputs below 64
+bytes take the direct scalar call.
+
+Measured on `sol` with Rust 1.102 nightly, LTO release and the `vsx`
+feature, pinned to CPU 12 (core 3, SMT siblings idle), median of 3
+processes, each reporting median of 7 per row. Raw logs: `/tmp/vsx-results/`
+on the host (`vsx-bench-1..3`, `vsx-sweep-1..3`).
+
+| GB/s | ascii | latin | cjk | box/mixed | emoji |
+|---|---|---|---|---|---|
+| ours scalar validate | 9.47 | 0.65 | 0.31 | 0.83 | 0.79 |
+| ours vsx validate | 25.81 | 2.89 | 2.20 | 2.28 | 2.23 |
+| std validate | 17.49 | 0.58 | 0.55 | 0.51 | 0.62 |
+| simdutf C++ validate | 17.78 | 2.45 | 2.45 | 2.45 | 2.45 |
+
+2.7x-7.1x over scalar validate and wins over std validate on every class
+(1.5x ASCII to 5.0x Latin). Against simdutf C++ validate: ASCII 1.45x and
+Latin 1.18x wins, CJK/box/emoji 0.90x-0.93x. simdutf8 has no POWER
+backend, so its validate rows match std on this machine. Run-to-run drift
+was at or below 0.04 GB/s on every row.
+
+Short-input and error-position sweep (external probe, same pinning,
+median of 3 processes, ABBA order):
+
+- Below 64 bytes both levels take the direct scalar call; measured
+  0.95x-1.00x, the ~1 ns residual being the std feature-detect load in
+  `validate_with`'s `is_supported()` guard (ascii len=8: 18.0 -> 19.0 ns).
+- From 64 bytes non-ASCII wins immediately (latin len=64: 8.8x, cjk 5.6x,
+  emoji 4.2x); one-block ASCII is parity within the table-setup tax
+  (len=65: 0.90x, len=96: 1.03x) and wins from 128 bytes (1.4x).
+- Long valid inputs win 2.4x (ascii 1 KiB) to 14.3x (latin 64 KiB).
+- Errors in the first block cost 2.0x-2.7x (byte 0: 22.6 -> 45.7 ns,
+  byte 63: 26.3 -> 70.6 ns); break-even sits between bytes 128 and 1024;
+  errors at byte 1024+ and truncated tails are 1.6x-2.0x faster. The same
+  tradeoff as the wasm and RVV validators, with smaller late-error wins
+  because scalar validate is much faster on this machine (9.47 GB/s
+  ASCII).
+
 ## Why the Decoder regresses on error-dense input
 
 On the `bench/` dirty input the VSX `Decoder` runs at 0.10 GB/s against scalar's

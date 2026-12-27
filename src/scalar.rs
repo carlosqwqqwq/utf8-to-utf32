@@ -94,6 +94,7 @@ pub(crate) fn validate(src: &[u8]) -> Result<(), Utf8Error> {
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "wasm32",
+    all(target_arch = "powerpc64", feature = "vsx"),
     all(target_arch = "riscv64", feature = "rvv")
 ))]
 pub(crate) fn validate_from(src: &[u8], start: usize) -> Result<(), Utf8Error> {

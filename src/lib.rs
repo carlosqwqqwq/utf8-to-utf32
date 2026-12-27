@@ -349,6 +349,8 @@ impl Level {
             Level::Scalar => scalar::validate,
             #[cfg(target_arch = "aarch64")]
             Level::Neon => aarch64::validate_neon,
+            #[cfg(all(target_arch = "powerpc64", feature = "vsx"))]
+            Level::Vsx => powerpc64::validate_vsx,
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             Level::Wasm => wasm32::validate_wasm,
             #[cfg(all(target_arch = "riscv64", feature = "rvv"))]
@@ -457,7 +459,11 @@ fn run_validator(kernel: ValidateKernel, src: &[u8]) -> Result<&str, Utf8Error> 
     Ok(unsafe { core::str::from_utf8_unchecked(src) })
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "wasm32",
+    all(target_arch = "powerpc64", feature = "vsx")
+))]
 const VALIDATE_DIRECT_SCALAR_BELOW: usize = 64;
 
 // RVV runs a block only while `len - i >= vlmax + 3`, and `supported()`
@@ -468,6 +474,7 @@ const VALIDATE_DIRECT_SCALAR_BELOW: usize = 35;
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "wasm32",
+    all(target_arch = "powerpc64", feature = "vsx"),
     all(target_arch = "riscv64", feature = "rvv")
 ))]
 #[inline]
@@ -490,6 +497,7 @@ pub fn validate(src: &[u8]) -> Result<&str, Utf8Error> {
     #[cfg(any(
         target_arch = "aarch64",
         target_arch = "wasm32",
+        all(target_arch = "powerpc64", feature = "vsx"),
         all(target_arch = "riscv64", feature = "rvv")
     ))]
     if src.len() < VALIDATE_DIRECT_SCALAR_BELOW {
@@ -508,6 +516,7 @@ pub fn validate_with(level: Level, src: &[u8]) -> Result<&str, Error> {
     #[cfg(any(
         target_arch = "aarch64",
         target_arch = "wasm32",
+        all(target_arch = "powerpc64", feature = "vsx"),
         all(target_arch = "riscv64", feature = "rvv")
     ))]
     if src.len() < VALIDATE_DIRECT_SCALAR_BELOW {
