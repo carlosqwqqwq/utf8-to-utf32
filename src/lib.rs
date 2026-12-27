@@ -5,7 +5,8 @@
 //! (`valid_up_to` / `error_len`, maximal-subpart error lengths).
 //!
 //! [`validate`] and [`validate_with`] expose validation without UTF-32 output;
-//! they return a borrowed `&str` with the same error semantics.
+//! they return a borrowed `&str` with the same error semantics. Explicit-level
+//! APIs report an unsupported level as [`Error::Unsupported`].
 //!
 //! # Implementations
 //!
@@ -172,6 +173,34 @@ impl core::fmt::Display for Utf8Error {
 #[cfg(feature = "std")]
 impl std::error::Error for Utf8Error {}
 
+/// Error from an explicit-level API: either the requested [`Level`] cannot
+/// run on this CPU or target, or the input is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Error {
+    /// The requested level is not supported here; the input was not examined.
+    Unsupported(Level),
+    /// Invalid UTF-8 input, with [`core::str::Utf8Error`] semantics.
+    Utf8(Utf8Error),
+    /// Invalid UTF-8 input during strict conversion, with [`Utf32Error`]
+    /// semantics.
+    Utf32(Utf32Error),
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Error::Unsupported(level) => {
+                write!(f, "level {level:?} is not supported on this CPU")
+            }
+            Error::Utf8(e) => e.fmt(f),
+            Error::Utf32(e) => e.fmt(f),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for Error {}
+
 /// Implementation level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -287,13 +316,11 @@ impl Level {
             .find(|l| l.name().eq_ignore_ascii_case(s))
     }
 
-    fn kernel(self) -> Kernel {
-        assert!(
-            self.is_supported(),
-            "level {:?} not supported on this CPU",
-            self
-        );
-        match self {
+    fn kernel(self) -> Option<Kernel> {
+        if !self.is_supported() {
+            return None;
+        }
+        Some(match self {
             Level::Scalar => scalar::convert,
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Level::Sse41 => x86::convert_sse41,
@@ -311,22 +338,20 @@ impl Level {
             Level::Wasm => wasm32::convert_wasm,
             #[allow(unreachable_patterns)]
             _ => scalar::convert,
-        }
+        })
     }
 
-    fn validate_kernel(self) -> ValidateKernel {
-        assert!(
-            self.is_supported(),
-            "level {:?} is not supported on this CPU",
-            self
-        );
-        match self {
+    fn validate_kernel(self) -> Option<ValidateKernel> {
+        if !self.is_supported() {
+            return None;
+        }
+        Some(match self {
             Level::Scalar => scalar::validate,
             #[cfg(target_arch = "aarch64")]
             Level::Neon => aarch64::validate_neon,
             #[allow(unreachable_patterns)]
             _ => scalar::validate,
-        }
+        })
     }
 
     #[cfg(feature = "alloc")]
@@ -401,7 +426,9 @@ fn active_kernel() -> Kernel {
         // SAFETY: only ever stores a `Kernel` fn pointer.
         return unsafe { core::mem::transmute::<*mut (), Kernel>(p) };
     }
-    let k = active_level().kernel();
+    // `active_level()` is always supported (detected or filtered by
+    // `is_supported`), so the fallback is unreachable.
+    let k = active_level().kernel().unwrap_or(scalar::convert);
     KERNEL.store(k as *mut (), Ordering::Relaxed);
     k
 }
@@ -413,7 +440,8 @@ fn active_validate_kernel() -> ValidateKernel {
         // SAFETY: `VALIDATE_KERNEL` only ever stores a `ValidateKernel` fn pointer.
         return unsafe { core::mem::transmute::<*mut (), ValidateKernel>(p) };
     }
-    let k = active_level().validate_kernel();
+    // `active_level()` is always supported, so the fallback is unreachable.
+    let k = active_level().validate_kernel().unwrap_or(scalar::validate);
     VALIDATE_KERNEL.store(k as *mut (), Ordering::Relaxed);
     k
 }
@@ -457,20 +485,18 @@ pub fn validate(src: &[u8]) -> Result<&str, Utf8Error> {
 ///
 /// Levels without a SIMD validator use the scalar decoder.
 ///
-/// # Panics
-///
-/// If `level` is not supported.
-pub fn validate_with(level: Level, src: &[u8]) -> Result<&str, Utf8Error> {
+/// Returns [`Error::Unsupported`] if `level` is not supported on this CPU or
+/// target, and [`Error::Utf8`] with std semantics if the input is invalid.
+pub fn validate_with(level: Level, src: &[u8]) -> Result<&str, Error> {
     #[cfg(target_arch = "aarch64")]
     if src.len() < VALIDATE_DIRECT_SCALAR_BELOW {
-        assert!(
-            level.is_supported(),
-            "level {:?} is not supported on this CPU",
-            level
-        );
-        return run_scalar_validator(src);
+        if !level.is_supported() {
+            return Err(Error::Unsupported(level));
+        }
+        return run_scalar_validator(src).map_err(Error::Utf8);
     }
-    run_validator(level.validate_kernel(), src)
+    let kernel = level.validate_kernel().ok_or(Error::Unsupported(level))?;
+    run_validator(kernel, src).map_err(Error::Utf8)
 }
 
 /// Converts UTF-8 `src` to UTF-32 in `dst`, returning the number of code points written.
@@ -496,18 +522,22 @@ pub fn utf8_to_utf32(src: &[u8], dst: &mut [MaybeUninit<u32>]) -> Result<usize, 
 ///
 /// # Panics
 ///
-/// If `level` is not supported, or `dst.len() < src.len()`.
+/// If `dst.len() < src.len()`.
+///
+/// Returns [`Error::Unsupported`] if `level` is not supported, and
+/// [`Error::Utf32`] with std semantics if the input is invalid.
 pub fn utf8_to_utf32_with(
     level: Level,
     src: &[u8],
     dst: &mut [MaybeUninit<u32>],
-) -> Result<usize, Utf32Error> {
+) -> Result<usize, Error> {
     assert!(
         dst.len() >= src.len(),
         "dst must be at least src.len() long"
     );
-    // SAFETY: dst has room for src.len() u32s; kernel() checks support.
-    unsafe { level.kernel()(src, dst.as_mut_ptr() as *mut u32, Mode::Strict) }
+    let kernel = level.kernel().ok_or(Error::Unsupported(level))?;
+    // SAFETY: dst has room for src.len() u32s.
+    unsafe { kernel(src, dst.as_mut_ptr() as *mut u32, Mode::Strict) }.map_err(Error::Utf32)
 }
 
 /// Lossy conversion into a slice, returning the number of code points written.
@@ -533,14 +563,17 @@ pub fn utf8_to_utf32_lossy(
 ///
 /// # Panics
 ///
-/// If `level` is not supported, or `dst.len() < src.len()`.
+/// If `dst.len() < src.len()`.
+///
+/// Returns [`Error::Unsupported`] if `level` is not supported.
 pub fn utf8_to_utf32_lossy_with(
     level: Level,
     src: &[u8],
     dst: &mut [MaybeUninit<u32>],
     c1_as_controls: bool,
-) -> usize {
-    lossy_slice(level.kernel(), src, dst, c1_as_controls)
+) -> Result<usize, Error> {
+    let kernel = level.kernel().ok_or(Error::Unsupported(level))?;
+    Ok(lossy_slice(kernel, src, dst, c1_as_controls))
 }
 
 fn lossy_slice(kernel: Kernel, src: &[u8], dst: &mut [MaybeUninit<u32>], c1: bool) -> usize {
@@ -565,17 +598,17 @@ pub fn utf8_to_utf32_lossy_into(src: &[u8], out: &mut Vec<u32>, c1_as_controls: 
 
 /// [`utf8_to_utf32_lossy_into`] at an explicit level.
 ///
-/// # Panics
-///
-/// If `level` is not supported.
+/// Returns [`Error::Unsupported`] if `level` is not supported.
 #[cfg(feature = "alloc")]
 pub fn utf8_to_utf32_lossy_into_with(
     level: Level,
     src: &[u8],
     out: &mut Vec<u32>,
     c1_as_controls: bool,
-) {
-    lossy_vec(level.kernel(), src, out, c1_as_controls)
+) -> Result<(), Error> {
+    let kernel = level.kernel().ok_or(Error::Unsupported(level))?;
+    lossy_vec(kernel, src, out, c1_as_controls);
+    Ok(())
 }
 
 #[cfg(feature = "alloc")]
@@ -699,14 +732,21 @@ impl Decoder {
 
     /// Decoder at [`active_level`].
     pub fn new() -> Self {
-        Self::with_level(active_level())
+        Self::build(active_level(), active_kernel())
     }
 
-    /// Decoder at an explicit level (panics if unsupported).
-    pub fn with_level(level: Level) -> Self {
+    /// Decoder at an explicit level.
+    ///
+    /// Returns [`Error::Unsupported`] if `level` is not supported.
+    pub fn with_level(level: Level) -> Result<Self, Error> {
+        let kernel = level.kernel().ok_or(Error::Unsupported(level))?;
+        Ok(Self::build(level, kernel))
+    }
+
+    fn build(level: Level, kernel: Kernel) -> Self {
         Decoder {
             scratch: Vec::with_capacity(Self::CHUNK + 4),
-            kernel: level.kernel(),
+            kernel,
             ascii: level.ascii_len(),
         }
     }

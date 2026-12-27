@@ -82,6 +82,13 @@ direct scalar call. Bad blocks and tails use `scalar::validate_from` from the
 block boundary for absolute std error positions. Conversion kernels still
 require a `src.len()`-element destination and write whole vectors.
 
+Explicit-level APIs (`validate_with`, `utf8_to_utf32_with`, the lossy `*_with`
+variants and `Decoder::with_level`) return `Error::Unsupported` when the
+requested level cannot run here instead of panicking; input errors keep their
+`Utf8Error`/`Utf32Error` semantics inside the same `Error` enum. The
+destination-length assert stays: it guards the unsafe whole-vector stores, not
+caller mistaking a level.
+
 ## Dispatch
 
 `Level` lists the implementations (`Scalar`, `Sse41`, `Avx2`, `Avx512`,

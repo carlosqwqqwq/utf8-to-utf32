@@ -120,11 +120,12 @@ fn rows(clean: bool) -> Vec<(String, F)> {
             format!("ours {} lossy_into (C1)", l.name()),
             Box::new(move |s: &[u8]| {
                 out.clear();
-                utf32::utf8_to_utf32_lossy_into_with(l, s, &mut out, true);
+                utf32::utf8_to_utf32_lossy_into_with(l, s, &mut out, true)
+                    .expect("bench runs supported levels");
                 out.len()
             }),
         ));
-        let mut dec = Decoder::with_level(l);
+        let mut dec = Decoder::with_level(l).expect("bench runs supported levels");
         r.push((
             format!("ours {} Decoder pieces", l.name()),
             Box::new(move |s: &[u8]| {

@@ -11,7 +11,11 @@ const BUF: usize = 96;
 
 fn check(level: Level, buf: &[u8], dst: &mut [MaybeUninit<u32>]) {
     let expected = std::str::from_utf8(buf);
-    match (&expected, &validate_with(level, buf)) {
+    let actual = validate_with(level, buf).map_err(|e| match e {
+        Error::Utf8(e) => e,
+        other => panic!("unexpected validate error {other:?}"),
+    });
+    match (&expected, &actual) {
         (Ok(expected), Ok(actual)) => assert_eq!(actual, expected, "{buf:02x?}"),
         (Err(expected), Err(actual)) => {
             assert_eq!(actual.valid_up_to(), expected.valid_up_to(), "{buf:02x?}");
@@ -20,7 +24,10 @@ fn check(level: Level, buf: &[u8], dst: &mut [MaybeUninit<u32>]) {
         (a, b) => panic!("validation mismatch {a:?} vs {b:?} on {buf:02x?}"),
     }
 
-    let got = utf8_to_utf32_with(level, buf, dst);
+    let got = utf8_to_utf32_with(level, buf, dst).map_err(|e| match e {
+        Error::Utf32(e) => e,
+        other => panic!("unexpected conversion error {other:?}"),
+    });
     match (expected, got) {
         (Ok(s), Ok(n)) => {
             assert_eq!(n, s.chars().count(), "{buf:02x?}");

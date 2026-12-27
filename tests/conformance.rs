@@ -104,7 +104,11 @@ fn reference_lossy(s: &[u8], c1: bool) -> Vec<u32> {
 
 fn check(level: Level, s: &[u8]) {
     let expected = std::str::from_utf8(s);
-    match (&expected, &validate_with(level, s)) {
+    let actual = validate_with(level, s).map_err(|e| match e {
+        Error::Utf8(e) => e,
+        other => panic!("{level:?} unexpected validate error {other:?}"),
+    });
+    match (&expected, &actual) {
         (Ok(expected), Ok(actual)) => {
             assert_eq!(actual, expected, "{level:?} validate on {s:02x?}");
         }
@@ -127,7 +131,10 @@ fn check(level: Level, s: &[u8]) {
 
     // strict
     let mut dst = vec![MaybeUninit::<u32>::uninit(); s.len()];
-    let got = utf8_to_utf32_with(level, s, &mut dst);
+    let got = utf8_to_utf32_with(level, s, &mut dst).map_err(|e| match e {
+        Error::Utf32(e) => e,
+        other => panic!("{level:?} unexpected conversion error {other:?}"),
+    });
     match expected {
         Ok(st) => {
             let exp: Vec<u32> = st.chars().map(|c| c as u32).collect();
@@ -166,7 +173,7 @@ fn check(level: Level, s: &[u8]) {
     }
     for c1 in [false, true] {
         let mut d = vec![MaybeUninit::<u32>::uninit(); s.len()];
-        let n = utf8_to_utf32_lossy_with(level, s, &mut d, c1);
+        let n = utf8_to_utf32_lossy_with(level, s, &mut d, c1).expect("supported level");
         let got: Vec<u32> = d[..n].iter().map(|x| unsafe { x.assume_init() }).collect();
         assert_eq!(got, reference_lossy(s, c1), "{level:?} lossy slice c1={c1}");
     }
@@ -180,7 +187,7 @@ fn check_alloc(level: Level, s: &[u8]) {
     // lossy, both policies; also against String::from_utf8_lossy
     for c1 in [false, true] {
         let mut out = vec![7u32];
-        utf8_to_utf32_lossy_into_with(level, s, &mut out, c1);
+        utf8_to_utf32_lossy_into_with(level, s, &mut out, c1).expect("supported level");
         assert_eq!(
             &out[1..],
             &reference_lossy(s, c1)[..],
@@ -188,14 +195,14 @@ fn check_alloc(level: Level, s: &[u8]) {
         );
     }
     let mut out = Vec::new();
-    utf8_to_utf32_lossy_into_with(level, s, &mut out, false);
+    utf8_to_utf32_lossy_into_with(level, s, &mut out, false).expect("supported level");
     let std_lossy: Vec<u32> = String::from_utf8_lossy(s)
         .chars()
         .map(|c| c as u32)
         .collect();
     assert_eq!(out, std_lossy);
     // pieces
-    let mut dec = Decoder::with_level(level);
+    let mut dec = Decoder::with_level(level).expect("supported level");
     let mut pcs = dec.pieces(s);
     let mut cps = Vec::new();
     let mut invalid = Vec::new();
@@ -342,7 +349,10 @@ fn exhaustive_pairs() {
                         s.extend_from_slice(tail);
                         s.extend_from_slice(&b"q".repeat(64));
                         let mut dst = vec![MaybeUninit::<u32>::uninit(); s.len()];
-                        let got = utf8_to_utf32_with(level, &s, &mut dst);
+                        let got = utf8_to_utf32_with(level, &s, &mut dst).map_err(|e| match e {
+                            Error::Utf32(e) => e,
+                            other => panic!("{level:?} unexpected conversion error {other:?}"),
+                        });
                         match std::str::from_utf8(&s) {
                             Ok(_) => assert!(got.is_ok(), "{level:?} {s:02x?}"),
                             Err(e) => {
@@ -403,10 +413,32 @@ fn dispatch_default() {
 }
 
 #[test]
-fn validate_with_rejects_unsupported_level() {
-    let level = Level::ALL
-        .into_iter()
-        .find(|level| !level.is_supported())
-        .unwrap();
-    assert!(std::panic::catch_unwind(|| validate_with(level, b"")).is_err());
+fn unsupported_level_returns_error() {
+    let Some(level) = Level::ALL.into_iter().find(|level| !level.is_supported()) else {
+        return;
+    };
+    let mut dst: Vec<MaybeUninit<u32>> = Vec::new();
+    assert!(matches!(
+        validate_with(level, b""),
+        Err(Error::Unsupported(l)) if l == level
+    ));
+    assert!(matches!(
+        utf8_to_utf32_with(level, b"", &mut dst),
+        Err(Error::Unsupported(l)) if l == level
+    ));
+    assert!(matches!(
+        utf8_to_utf32_lossy_with(level, b"", &mut dst, false),
+        Err(Error::Unsupported(l)) if l == level
+    ));
+    #[cfg(feature = "alloc")]
+    {
+        assert!(matches!(
+            utf8_to_utf32_lossy_into_with(level, b"", &mut Vec::new(), false),
+            Err(Error::Unsupported(l)) if l == level
+        ));
+        assert!(matches!(
+            Decoder::with_level(level),
+            Err(Error::Unsupported(l)) if l == level
+        ));
+    }
 }
