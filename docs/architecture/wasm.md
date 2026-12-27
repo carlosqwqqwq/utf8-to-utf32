@@ -134,7 +134,29 @@ matches, hence the 0.3.0 version bump). `is_supported` is
 `cfg!(target_feature = "simd128")` on wasm32, so `detect()` picks `Wasm`
 automatically on SIMD builds and `UTF32_LEVEL=wasm` works through
 `from_name`. Without `+simd128` the `kernel()`/`ascii_len()` arms are cfg'd
-out and the wildcard arms return the scalar functions.
+out and the wildcard arms return the scalar functions. The `validate_kernel()`
+arm maps `Wasm` to `validate_wasm` under the same cfg.
+
+## No-output validation
+
+`validate_wasm` (`wasm_validate_impl`) reuses the block checks without
+producing UTF-32 output, mirroring the NEON validator:
+
+- 64-byte blocks, four `v128` loads; the loop runs while `i + 64 <= len`.
+- All-ASCII blocks skip 64 bytes on one OR of the block plus a single
+  `u8x16_ge`/`any_true` test (the OR-trick is valid for the 0x80 sign-bit
+  test only).
+- The `LONG` tier is selected by OR-ing the four `>= 0xE0` compare masks
+  (the OR-trick is invalid above 0x80), then one `any_true`.
+- A bad block returns `scalar::validate_from(src, i)` from the block start,
+  so error positions keep exact std semantics; there is no cut/decode phase
+  because nothing is written.
+- The block advance shortens to 61/62/63 when a character starts in the
+  last three bytes and runs past the block, keeping every block on a
+  character boundary; the tail goes to `scalar::validate_from`.
+- Inputs below 64 bytes never reach the kernel: `validate`/`validate_with`
+  take the direct scalar call (`VALIDATE_DIRECT_SCALAR_BELOW`), on wasm32
+  as on aarch64.
 
 ## Measured behaviour
 
@@ -189,17 +211,42 @@ comparable with the other architecture pages.
 
 ![GB/s by implementation and input type on wasm32 under wasmtime](../performance-wasm.svg)
 
+### Validation only (2026-12-27)
+
+New since the tables above: `validate_wasm`, measured with the protocol in
+`bench/results/wasm.md` (quiet window, CPU 100/NUMA node 3, median of 5
+processes, ~1 MB inputs):
+
+| GB/s | ascii | latin | cjk | box/mixed | emoji |
+|---|---|---|---|---|---|
+| ours scalar validate | 8.59 | 1.22 | 0.52 | 1.48 | 1.06 |
+| ours wasm validate | 38.27 | 5.18 | 4.10 | 4.32 | 3.88 |
+| std validate | 9.06 | 0.86 | 0.67 | 0.72 | 0.80 |
+| simdutf8 validate | 24.46 | 5.13 | 5.13 | 5.14 | 5.14 |
+
+2.9x-7.9x over scalar validate and 4.2x-6.1x over std validate; beats
+simdutf8 validate on ASCII (1.56x), ties Latin, loses CJK/box/emoji
+(0.75x-0.84x). Sweep: parity below 64 B (direct scalar call on both
+levels), early errors 1.2-2x slower, late errors and truncated tails
+2.4-2.9x faster.
+
 ### Ideas that were evaluated
 
 | Idea | Outcome |
 |---|---|
 | `decode_wide4`: skip 2/3-byte arithmetic and class selects in quarters whose leads are all 4-byte | Kept: emoji went from 0.90x (a loss) to 1.10x on V8; conformance stayed at 0 mismatches. |
 | Runtime SIMD detection at dispatch | Not possible: rustc 1.101 has no wasm feature-detect macro; detection is compile-time `cfg!(target_feature = "simd128")` only. |
+| No-output validation kernel (`validate_wasm`) | Kept: 2.9x-7.9x over scalar validate on ~1 MB clean inputs and 4.2x-6.1x over std validate; early errors in the first block 1.2-2x slower (scalar resolves from the block start), late errors 2.4-2.9x faster; below 64 B both levels are the direct scalar call. Numbers in `bench/results/wasm.md`. |
 | In-tree wasm bench via wasmtime | Kept: the bench builds for `wasm32-wasip2` with `--no-default-features` (the simdutf C++ row is cfg-gated out, its C++ cannot cross-compile) and runs as a WASI 0.2 component; `bench/results/wasm.md`. |
 | In-tree wasm tests via `wasm-bindgen-test` | Not attempted: conformance runs through the external node harness; adding the dev-dependency is a separate decision. |
 
 ### Known weak spots
 
+- **Early errors pay a full block** (validation): an error in the first 64
+  bytes costs 1.2-2x over scalar validate (18.8 -> 32.7 ns at byte 0, 23.5 ->
+  46.4 ns at byte 63) because the block is validated before scalar resolves
+  from its start; errors at byte 1024+ are 2.4-2.9x faster. One-block ASCII
+  inputs also lose 2-8% to table setup.
 - **emoji and dirty lose to scalar on wasmtime** (0.81x, 0.79x) and dirty
   loses on V8 (0.87x): the scalar error-path inlining made scalar itself
   much faster on wasm runtimes, and the kernel's error path is

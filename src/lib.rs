@@ -349,6 +349,8 @@ impl Level {
             Level::Scalar => scalar::validate,
             #[cfg(target_arch = "aarch64")]
             Level::Neon => aarch64::validate_neon,
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            Level::Wasm => wasm32::validate_wasm,
             #[allow(unreachable_patterns)]
             _ => scalar::validate,
         })
@@ -453,10 +455,10 @@ fn run_validator(kernel: ValidateKernel, src: &[u8]) -> Result<&str, Utf8Error> 
     Ok(unsafe { core::str::from_utf8_unchecked(src) })
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
 const VALIDATE_DIRECT_SCALAR_BELOW: usize = 64;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
 #[inline]
 fn run_scalar_validator(src: &[u8]) -> Result<&str, Utf8Error> {
     scalar::validate(src)?;
@@ -474,7 +476,7 @@ fn run_scalar_validator(src: &[u8]) -> Result<&str, Utf8Error> {
 /// ```
 #[inline]
 pub fn validate(src: &[u8]) -> Result<&str, Utf8Error> {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
     if src.len() < VALIDATE_DIRECT_SCALAR_BELOW {
         return run_scalar_validator(src);
     }
@@ -488,7 +490,7 @@ pub fn validate(src: &[u8]) -> Result<&str, Utf8Error> {
 /// Returns [`Error::Unsupported`] if `level` is not supported on this CPU or
 /// target, and [`Error::Utf8`] with std semantics if the input is invalid.
 pub fn validate_with(level: Level, src: &[u8]) -> Result<&str, Error> {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
     if src.len() < VALIDATE_DIRECT_SCALAR_BELOW {
         if !level.is_supported() {
             return Err(Error::Unsupported(level));

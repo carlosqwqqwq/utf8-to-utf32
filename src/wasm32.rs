@@ -28,7 +28,7 @@
 #![cfg_attr(not(feature = "alloc"), allow(dead_code))]
 
 use crate::scalar;
-use crate::{Mode, Utf32Error};
+use crate::{Mode, Utf32Error, Utf8Error};
 use core::arch::wasm32::*;
 
 // ---- Keiser–Lemire validation tables (bit encoding shared with NEON) -------
@@ -533,6 +533,81 @@ pub(crate) unsafe fn convert_wasm(
     mode: Mode,
 ) -> Result<usize, Utf32Error> {
     wasm_impl(src, dst, mode)
+}
+
+/// Safety: all vector and scalar loads stay within `src`.
+#[target_feature(enable = "simd128")]
+unsafe fn wasm_validate_impl(src: &[u8]) -> Result<(), Utf8Error> {
+    let len = src.len();
+    let p = src.as_ptr();
+    let mut i = 0usize;
+    let tables = Tables {
+        b1h: v128_load(B1_HIGH.as_ptr() as *const v128),
+        b1l: v128_load(B1_LOW.as_ptr() as *const v128),
+        b2h: v128_load(B2_HIGH.as_ptr() as *const v128),
+    };
+    let z = i8x16_splat(0);
+    let ge_80 = splat(0x80);
+    let ge_e0 = splat(0xE0);
+    while i + 64 <= len {
+        let pi = p.add(i);
+        let a = [
+            v128_load(pi as *const v128),
+            v128_load(pi.add(16) as *const v128),
+            v128_load(pi.add(32) as *const v128),
+            v128_load(pi.add(48) as *const v128),
+        ];
+        // Any byte >= 0x80 iff the OR of the block has the high bit set (0x80
+        // is the sign bit), so one compare + any_true replaces four bitmasks.
+        let or4 = v128_or(v128_or(a[0], a[1]), v128_or(a[2], a[3]));
+        if !v128_any_true(u8x16_ge(or4, ge_80)) {
+            i += 64;
+            continue;
+        }
+
+        // The OR-trick is invalid above 0x80 (0x80|0x60 == 0xE0): OR the
+        // compare masks instead, then one any_true instead of four bitmasks.
+        let long = v128_any_true(v128_or(
+            v128_or(u8x16_ge(a[0], ge_e0), u8x16_ge(a[1], ge_e0)),
+            v128_or(u8x16_ge(a[2], ge_e0), u8x16_ge(a[3], ge_e0)),
+        ));
+        let e = if !long {
+            [
+                validate::<false>(z, a[0], &tables),
+                validate::<false>(a[0], a[1], &tables),
+                validate::<false>(a[1], a[2], &tables),
+                validate::<false>(a[2], a[3], &tables),
+            ]
+        } else {
+            [
+                validate::<true>(z, a[0], &tables),
+                validate::<true>(a[0], a[1], &tables),
+                validate::<true>(a[1], a[2], &tables),
+                validate::<true>(a[2], a[3], &tables),
+            ]
+        };
+        if v128_any_true(v128_or(v128_or(e[0], e[1]), v128_or(e[2], e[3]))) {
+            return scalar::validate_from(src, i);
+        }
+
+        // Does a character start in the last three bytes and run past the block?
+        let adv = if *pi.add(63) >= 0xC0 {
+            63
+        } else if *pi.add(62) >= 0xE0 {
+            62
+        } else if *pi.add(61) >= 0xF0 {
+            61
+        } else {
+            64
+        };
+        i += adv;
+    }
+    scalar::validate_from(src, i)
+}
+
+pub(crate) fn validate_wasm(src: &[u8]) -> Result<(), Utf8Error> {
+    // SAFETY: `wasm_validate_impl` keeps every load within `src`.
+    unsafe { wasm_validate_impl(src) }
 }
 
 #[cfg(feature = "alloc")]
