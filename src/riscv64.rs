@@ -20,6 +20,7 @@
 use crate::scalar;
 use crate::{Mode, Utf32Error, Utf8Error};
 use core::arch::asm;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 const ERR_STRETCH: usize = 32;
 const ERR_BACKOFF_MAX: u32 = 5;
@@ -34,17 +35,22 @@ unsafe fn vlen_bytes() -> usize {
 }
 
 /// The decode paths use fixed-width register groups sized for 32-byte
-/// vectors, so they require VLEN=256.
+/// vectors, so they require VLEN=256. The feature bits and vlmax are fixed
+/// hardware properties, so the check is cached after the first call.
 pub(crate) fn supported() -> bool {
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
     #[cfg(not(feature = "std"))]
-    if !cfg!(target_feature = "v") {
-        return false;
-    }
+    let has_v = cfg!(target_feature = "v");
     #[cfg(feature = "std")]
-    if !std::arch::is_riscv_feature_detected!("v") {
-        return false;
-    }
-    unsafe { vlen_bytes() == 32 }
+    let has_v = std::arch::is_riscv_feature_detected!("v");
+    let ok = has_v && unsafe { vlen_bytes() == 32 };
+    CACHED.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+    ok
 }
 
 /// Offset of the first non-ASCII byte in the first `n` bytes at `p`, or -1.

@@ -262,7 +262,10 @@ re-run 2026-12-27 in /tmp/rvv-final/sweep-1..3):
   scalar return while `riscv64::supported()` re-reads vlmax through
   `vlen_bytes()` on every call; the default `validate()` guard has no
   level check and is at parity by construction. Caching `supported()`
-  in a static would remove the residual.
+  in a static removed ~5-6 ns per call (post-caching sweep 2026-12-27:
+  sub-35-byte rows 0.95x-1.00x, ascii len=8 72.4 -> 67.5 ns, parity at
+  63-65 bytes; raw logs /tmp/rvv-cache/ on the host); the remaining ~3 ns
+  is the cached atomic load plus branch in the support check itself.
 - 35-96 byte inputs win 1.4x-3.5x on non-ASCII classes; one-block ASCII
   loses a few percent to table setup.
 - Long valid inputs win 3.0x-6.8x.
