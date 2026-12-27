@@ -128,6 +128,20 @@ median of 3 processes, ABBA order):
   because scalar validate is much faster on this machine (9.47 GB/s
   ASCII).
 
+An early-error prologue was measured and rejected (2026-12-27, same
+machine, sweep probe, median of 3 processes): resolving the first K bytes
+with the scalar decoder before SIMD setup removes the first-block penalty
+for errors inside the window (error at byte 0: 0.49x -> 1.18x of scalar
+with K=16) but taxes every clean call. With K=16 the tax halves short
+clean ASCII (len=64: 1.00x -> 0.50x with a per-character walk, 0.70x with
+a bounded SWAR ASCII skip) and cuts short non-ASCII wins by half or more
+(latin len=64: 8.76x -> 5.73x per-character, 2.54x with the SWAR skip);
+every clean row a smaller K=4 window touched still lost against the
+baseline. The penalty being mitigated is bounded (~23 ns here) and paid
+only when the error sits in the first block, while the tax is paid on
+every call, so the kernels keep the committed shape. Retrying needs a
+fresh measurement that shows the tax below noise on clean input.
+
 ## Why the Decoder regresses on error-dense input
 
 On the `bench/` dirty input the VSX `Decoder` runs at 0.10 GB/s against scalar's
