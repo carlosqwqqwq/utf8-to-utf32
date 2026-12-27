@@ -351,6 +351,8 @@ impl Level {
             Level::Neon => aarch64::validate_neon,
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             Level::Wasm => wasm32::validate_wasm,
+            #[cfg(all(target_arch = "riscv64", feature = "rvv"))]
+            Level::Rvv => riscv64::validate_rvv,
             #[allow(unreachable_patterns)]
             _ => scalar::validate,
         })
@@ -458,7 +460,16 @@ fn run_validator(kernel: ValidateKernel, src: &[u8]) -> Result<&str, Utf8Error> 
 #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
 const VALIDATE_DIRECT_SCALAR_BELOW: usize = 64;
 
-#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+// RVV runs a block only while `len - i >= vlmax + 3`, and `supported()`
+// gates the level on vlmax == 32, so shorter inputs never reach the asm loop.
+#[cfg(all(target_arch = "riscv64", feature = "rvv"))]
+const VALIDATE_DIRECT_SCALAR_BELOW: usize = 35;
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "wasm32",
+    all(target_arch = "riscv64", feature = "rvv")
+))]
 #[inline]
 fn run_scalar_validator(src: &[u8]) -> Result<&str, Utf8Error> {
     scalar::validate(src)?;
@@ -476,7 +487,11 @@ fn run_scalar_validator(src: &[u8]) -> Result<&str, Utf8Error> {
 /// ```
 #[inline]
 pub fn validate(src: &[u8]) -> Result<&str, Utf8Error> {
-    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "wasm32",
+        all(target_arch = "riscv64", feature = "rvv")
+    ))]
     if src.len() < VALIDATE_DIRECT_SCALAR_BELOW {
         return run_scalar_validator(src);
     }
@@ -490,7 +505,11 @@ pub fn validate(src: &[u8]) -> Result<&str, Utf8Error> {
 /// Returns [`Error::Unsupported`] if `level` is not supported on this CPU or
 /// target, and [`Error::Utf8`] with std semantics if the input is invalid.
 pub fn validate_with(level: Level, src: &[u8]) -> Result<&str, Error> {
-    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "wasm32",
+        all(target_arch = "riscv64", feature = "rvv")
+    ))]
     if src.len() < VALIDATE_DIRECT_SCALAR_BELOW {
         if !level.is_supported() {
             return Err(Error::Unsupported(level));

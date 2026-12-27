@@ -1,6 +1,8 @@
 # riscv64: the RVV kernel
 
-`src/riscv64.rs` holds one kernel, `rvv_impl`. It is gated behind the `rvv`
+`src/riscv64.rs` holds the conversion kernel, `rvv_impl`, and the no-output
+validator, `rvv_validate_impl`; both run their block loops as `global_asm!`
+functions. It is gated behind the `rvv`
 Cargo feature and needs a nightly toolchain (`riscv_target_feature` and, with
 `std`, `stdarch_riscv_feature_detection`). Default stable builds do not compile
 it.
@@ -135,6 +137,32 @@ consecutive failure up to `ERR_BACKOFF_MAX`. This follows the other kernels:
 validation, prefix decode and a restart on every error would otherwise dominate
 on input with an error every few bytes.
 
+## No-output validation
+
+`rvv_validate_blocks` is a second `global_asm!` function: the block load,
+boundary advance and lookup validation of `rvv_blocks`, without the decode and
+store paths. It returns the index where validation stopped — the start of the
+first bad block, or of the scalar tail — and the Rust wrapper finishes with
+`scalar::validate_from`, so error positions keep exact std semantics. There is
+no re-entry: unlike the conversion loop, which decodes the valid prefix and
+resolves one character before retrying, the validator stops at the first bad
+block and lets scalar resolve everything from there.
+
+The validation sequence is verbatim from `rvv_blocks`: tables in v28..=v30 and
+lane indices in v24 loaded once at entry, previous-byte slides v10..=v12,
+three `vrgather.vv` lookups, all boolean combining in mask registers, `vl = n`
+with `adv` applied only as a mask on the error result, and the extra term for
+a lead whose continuation lies past the shortened advance. ASCII regions
+advance by `n`; other blocks by `adv`. No stack is used. Labels are
+`V`-prefixed to stay distinct from `rvv_blocks` in the shared assembly unit.
+
+`Level::Rvv` maps to `validate_rvv` in `validate_kernel()` under
+`all(target_arch = "riscv64", feature = "rvv")`; other levels keep the scalar
+validator. Inputs below 35 bytes (`vlmax + 3`, with `supported()` gating vlmax
+to 32) never reach the asm loop and take the direct scalar call, as on aarch64
+and wasm32 below 64 bytes; the sweep below measures both sides of that
+threshold.
+
 ## Measured behaviour
 
 Measured on `f3_4`, a Spacemit X60 riscv64 machine with the V extension, with
@@ -193,11 +221,49 @@ kept throughput on this machine, where a full register is already 32 bytes.
 The non-ASCII decode remains fixed to VLEN=256 by its register groups and the
 error-prefix helper's 32-byte buffers.
 
+### Validation only (2026-12-27)
+
+`validate_rvv`, measured on f3_4 with nightly 1.102, LTO release,
+`CXXFLAGS="-march=rv64gcv"`, pinned to core 7, base and patched binaries
+alternated in two ABBA blocks (four processes per side, each reporting
+median of 7 per row; table is the median across processes). Raw logs:
+`/tmp/rvv-bench/` on the host. The patched binary predates the 35-byte
+direct-scalar threshold, which only affects inputs below 35 bytes; the
+~1 MB rows below are unchanged by it, and conformance plus exhaustive
+were re-run green on hardware after the threshold.
+
+| GB/s | ascii | latin | cjk | box/mixed | emoji |
+|---|---|---|---|---|---|
+| ours scalar validate | 0.64 | 0.16 | 0.08 | 0.19 | 0.17 |
+| ours rvv validate | 2.52 | 0.40 | 0.39 | 0.39 | 0.39 |
+| std validate | 2.16 | 0.21 | 0.20 | 0.20 | 0.23 |
+| simdutf C++ validate | 4.84 | 0.98 | 0.98 | 0.98 | 0.98 |
+
+3.94x/2.50x/4.88x/2.05x/2.26x over scalar validate; wins over std
+validate on every class (1.2x-2.0x). simdutf's RVV backend stays ahead
+at pure validation (0.40x-0.52x of simdutf C++ validate). Conversion
+guardrails between base and patched binaries are within 0.8% on every
+row.
+
+Sweep (external probe, median of 3 processes, ABBA order, pinned core 7;
+short-input rows predate the 35-byte threshold):
+
+- Below 35 bytes the threshold now makes both levels the direct scalar
+  call; before it, inputs of 8-32 bytes paid the table setup and lost
+  0.59x-0.93x (ascii len=8: 62.5 -> 104.4 ns).
+- 35-96 byte inputs win 1.4x-3.5x on non-ASCII classes; one-block ASCII
+  loses a few percent to table setup.
+- Long valid inputs win 3.0x-6.8x.
+- Errors in the first block cost 1.3x-2.6x (byte 0: 77.5 -> 202.7 ns,
+  byte 63: 161.5 -> 291.5 ns); errors at byte 1024+ and truncated tails
+  are 2.7x-3.2x faster.
+
 ### Ideas that were evaluated
 
 | Idea | Outcome |
 |---|---|
 | ALU-only validation when no byte below `adv` is `>= 0xE0`, after rogue-unit's 1+2-byte tier (the NEON experiment in [aarch64.md](aarch64.md)): mask-register compares instead of the three `vrgather.vv` lookups, the class test doubling as the decode 3-byte test | Rejected. Correctness held on hardware (conformance 6/6, exhaustive 2/2), but Latin gained only 0.8% (0.194 to 0.196 GB/s) while every lookup-path class lost: CJK 0.196 to 0.191, box 0.188 to 0.185, emoji 0.193 to 0.179; ascii and dirty unchanged. utf32-bench, median of 7, base and patched binaries alternated on one pinned core of f3_4, 3-decimal print. `rvv_blocks` grew 250 to 270 instructions and 16 to 20 branches; on this in-order core the added taken branches cost more than the gathers saved. |
+| No-output validation kernel (`rvv_validate_blocks`) | Kept: 2.1x-4.9x over scalar validate on ~1 MB clean inputs and wins over std validate on every class; early errors in the first block 1.3x-2.6x slower (scalar resolves from the block start), late errors 2.7x-3.2x faster; inputs below 35 B take the direct scalar call. Numbers in `bench/results/riscv.md`. |
 
 ## Why the hot loop is `global_asm!`
 

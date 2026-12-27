@@ -18,7 +18,7 @@
 #![cfg_attr(not(feature = "alloc"), allow(dead_code))]
 
 use crate::scalar;
-use crate::{Mode, Utf32Error};
+use crate::{Mode, Utf32Error, Utf8Error};
 use core::arch::asm;
 
 const ERR_STRETCH: usize = 32;
@@ -477,6 +477,146 @@ extern "C" {
         ip: *mut usize,
         op: *mut usize,
     ) -> isize;
+}
+
+// No-output validation loop: the same block load, boundary advance and
+// Keiser-Lemire lookup validation as `rvv_blocks`, without the decode and
+// store paths. Returns the index where validation stopped: the start of the
+// first bad block, or of the scalar tail when every block was valid. The
+// caller finishes with `scalar::validate_from`, which resolves the exact
+// error position (or the tail) with std semantics.
+//
+// Registers: v28..=v30 hold the lookup tables and v24 the lane indices, all
+// loaded once at entry; v8 is the block, v10..=v12 the previous-byte slides,
+// v13..=v18 the lookup temporaries and v0..=v7 masks. All boolean combining
+// stays in mask registers, as in `rvv_blocks`; validation runs with `vl = n`
+// and `adv` only masks the result, exactly as in the conversion loop. No
+// stack is used.
+core::arch::global_asm!(
+    r#"
+    .option arch, +v
+    .globl rvv_validate_blocks
+    .type rvv_validate_blocks, @function
+rvv_validate_blocks:
+    # a0 = src, a1 = len, a2 = vlmax; returns a0 = stop index.
+    mv t0, zero
+    li a6, 32
+    vsetvli x0, a6, e8, m1, ta, ma
+    la a6, {t1h}
+    vle8.v v28, (a6)
+    la a6, {t1l}
+    vle8.v v29, (a6)
+    la a6, {t2h}
+    vle8.v v30, (a6)
+    vid.v v24
+Vloop:
+    sub t3, a1, t0
+    addi a6, a2, 3
+    blt t3, a6, Vdone
+    addi t3, t3, -3
+    blt t3, a2, Vn_ok
+    mv t3, a2
+Vn_ok:
+    add t2, a0, t0
+    vsetvli zero, t3, e8, m1, ta, ma
+    vle8.v v8, (t2)
+    li a6, 0x7f
+    vmsgtu.vx v0, v8, a6
+    vfirst.m t6, v0
+    bltz t6, Vascii
+    addi t6, t2, -1
+    add t6, t6, t3
+    lbu t6, 0(t6)
+    li a6, 0xc0
+    blt t6, a6, Vadv2
+    addi t4, t3, -1
+    j Vadv_done
+Vadv2:
+    addi t6, t2, -2
+    add t6, t6, t3
+    lbu t6, 0(t6)
+    li a6, 0xe0
+    blt t6, a6, Vadv3
+    addi t4, t3, -2
+    j Vadv_done
+Vadv3:
+    addi t6, t2, -3
+    add t6, t6, t3
+    lbu t6, 0(t6)
+    li a6, 0xf0
+    blt t6, a6, Vadv32
+    addi t4, t3, -3
+    j Vadv_done
+Vadv32:
+    mv t4, t3
+Vadv_done:
+    vmv.v.i v10, 0
+    vslideup.vi v10, v8, 1
+    vmv.v.i v11, 0
+    vslideup.vi v11, v8, 2
+    vmv.v.i v12, 0
+    vslideup.vi v12, v8, 3
+    vsrl.vi v13, v10, 4
+    vand.vi v14, v10, 15
+    vsrl.vi v15, v8, 4
+    vrgather.vv v16, v28, v13
+    vrgather.vv v17, v29, v14
+    vrgather.vv v18, v30, v15
+    vand.vv v16, v16, v17
+    vand.vv v16, v16, v18
+    vmsne.vi v0, v16, 0
+    li a6, 0xdf
+    vmsgtu.vx v2, v11, a6
+    li a6, 0xef
+    vmsgtu.vx v3, v12, a6
+    vmor.mm v1, v2, v3
+    vmxor.mm v0, v0, v1
+    vmsltu.vx v5, v24, t4
+    vmand.mm v0, v0, v5
+    li a6, 0xbf
+    vmsgtu.vx v7, v10, a6
+    vmor.mm v7, v7, v1
+    vmnot.m v6, v5
+    vmand.mm v6, v6, v7
+    li a6, 0x7f
+    vmsgtu.vx v7, v8, a6
+    li a6, 0xc0
+    vmsltu.vx v4, v8, a6
+    vmand.mm v7, v7, v4
+    vmnot.m v4, v7
+    vmand.mm v6, v6, v4
+    vmor.mm v0, v0, v6
+    vfirst.m t5, v0
+    bgez t5, Vdone
+    add t0, t0, t4
+    j Vloop
+Vascii:
+    add t0, t0, t3
+    j Vloop
+Vdone:
+    mv a0, t0
+    ret
+    .size rvv_validate_blocks, .-rvv_validate_blocks
+"#,
+    t1h = sym GB1_HIGH,
+    t1l = sym GB1_LOW,
+    t2h = sym GB2_HIGH,
+);
+
+extern "C" {
+    fn rvv_validate_blocks(src: *const u8, len: usize, vlmax: usize) -> usize;
+}
+
+/// Safety: all vector and scalar loads stay within `src`.
+#[target_feature(enable = "v")]
+unsafe fn rvv_validate_impl(src: &[u8]) -> Result<(), Utf8Error> {
+    let stop = unsafe { rvv_validate_blocks(src.as_ptr(), src.len(), vlen_bytes()) };
+    scalar::validate_from(src, stop)
+}
+
+pub(crate) fn validate_rvv(src: &[u8]) -> Result<(), Utf8Error> {
+    // SAFETY: `rvv_validate_impl` keeps every load within `src`.
+    unsafe { rvv_validate_impl(src) }
 }
 
 #[target_feature(enable = "v")]

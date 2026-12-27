@@ -91,7 +91,11 @@ pub(crate) fn validate(src: &[u8]) -> Result<(), Utf8Error> {
 }
 
 /// Validate `src[start..]` and make error positions absolute within `src`.
-#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "wasm32",
+    all(target_arch = "riscv64", feature = "rvv")
+))]
 pub(crate) fn validate_from(src: &[u8], start: usize) -> Result<(), Utf8Error> {
     validate(&src[start..]).map_err(|e| Utf8Error {
         valid_up_to: start + e.valid_up_to,
