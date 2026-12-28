@@ -21,7 +21,7 @@
 #![cfg_attr(not(feature = "alloc"), allow(dead_code))]
 
 use crate::scalar;
-use crate::{Mode, Utf32Error};
+use crate::{Mode, Utf32Error, Utf8Error};
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
@@ -333,6 +333,76 @@ pub(crate) unsafe fn convert_sse41(
     sse41_impl(src, dst, mode)
 }
 
+/// Safety: all vector loads stay within `src`.
+#[target_feature(enable = "sse2,ssse3,sse4.1,popcnt")]
+unsafe fn sse41_validate_impl(src: &[u8]) -> Result<(), Utf8Error> {
+    let len = src.len();
+    let p = src.as_ptr();
+    let mut i = 0usize;
+    // Validation reads only the 64 mask bytes, not the decode lookahead, so
+    // the loop runs while a full mask window is available.
+    while i + 64 <= len {
+        let a = _mm_loadu_si128(p.add(i) as *const __m128i);
+        let b = _mm_loadu_si128(p.add(i + 16) as *const __m128i);
+        let c = _mm_loadu_si128(p.add(i + 32) as *const __m128i);
+        let d = _mm_loadu_si128(p.add(i + 48) as *const __m128i);
+        macro_rules! mm {
+            ($v:ident => $e:expr) => {{
+                let m = |$v: __m128i| _mm_movemask_epi8($e) as u32 as u64;
+                m(a) | (m(b) << 16) | (m(c) << 32) | (m(d) << 48)
+            }};
+        }
+        let hi = mm!(x => x);
+        // Leading ASCII run: every byte is a complete character, so the skip
+        // lands on a boundary. With hi == 0 this skips the whole window.
+        let tz = (hi.trailing_zeros() & !3) as usize;
+        if tz >= 4 {
+            i += tz;
+            continue;
+        }
+        macro_rules! ge {
+            ($x:expr) => {
+                mm!(v => _mm_cmpgt_epi8(v, _mm_set1_epi8(th($x)))) & hi
+            };
+        }
+        macro_rules! eq {
+            ($x:expr) => {
+                mm!(v => _mm_cmpeq_epi8(v, _mm_set1_epi8($x as u8 as i8)))
+            };
+        }
+        const P: u32 = SSE41_P as u32;
+        let pm = (1u64 << P) - 1;
+        let (c0, e0, f0) = (ge!(0xC0), ge!(0xE0), ge!(0xF0));
+        let valid = match plan(hi, c0, ge!(0xC2), e0, f0, ge!(0xF5), P) {
+            Ok((_, adv)) if e0 & pm == 0 => Some(adv),
+            Ok((_, adv)) => {
+                let rb = ranges_bad(
+                    eq!(0xE0),
+                    eq!(0xED),
+                    eq!(0xF0),
+                    eq!(0xF4),
+                    ge!(0xA0),
+                    ge!(0x90),
+                ) & pm;
+                (rb == 0).then_some(adv)
+            }
+            Err(_) => None,
+        };
+        match valid {
+            Some(adv) => i += adv,
+            // The scalar walk re-validates from the block boundary and owns
+            // the error semantics, as on the other architectures.
+            None => return scalar::validate_from(src, i),
+        }
+    }
+    scalar::validate_from(src, i)
+}
+
+pub(crate) fn validate_sse41(src: &[u8]) -> Result<(), Utf8Error> {
+    // SAFETY: `sse41_validate_impl` keeps every load within `src`.
+    unsafe { sse41_validate_impl(src) }
+}
+
 #[target_feature(enable = "sse2")]
 unsafe fn ascii_len_sse2_impl(src: &[u8]) -> usize {
     let mut i = 0;
@@ -579,6 +649,74 @@ pub(crate) unsafe fn convert_avx2(
     mode: Mode,
 ) -> Result<usize, Utf32Error> {
     avx2_impl(src, dst, mode)
+}
+
+/// Safety: all vector loads stay within `src`.
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn avx2_validate_impl(src: &[u8]) -> Result<(), Utf8Error> {
+    let len = src.len();
+    let p = src.as_ptr();
+    let mut i = 0usize;
+    while i + 64 <= len {
+        let a = _mm256_loadu_si256(p.add(i) as *const __m256i);
+        let b = _mm256_loadu_si256(p.add(i + 32) as *const __m256i);
+        macro_rules! mm {
+            ($x:expr, $y:expr) => {
+                (_mm256_movemask_epi8($x) as u32 as u64)
+                    | ((_mm256_movemask_epi8($y) as u32 as u64) << 32)
+            };
+        }
+        let hi = mm!(a, b);
+        let tz = (hi.trailing_zeros() & !7) as usize;
+        if tz >= 8 {
+            i += tz;
+            continue;
+        }
+        macro_rules! ge {
+            ($x:expr) => {
+                mm!(
+                    _mm256_cmpgt_epi8(a, _mm256_set1_epi8(th($x))),
+                    _mm256_cmpgt_epi8(b, _mm256_set1_epi8(th($x)))
+                ) & hi
+            };
+        }
+        macro_rules! eq {
+            ($x:expr) => {
+                mm!(
+                    _mm256_cmpeq_epi8(a, _mm256_set1_epi8($x as u8 as i8)),
+                    _mm256_cmpeq_epi8(b, _mm256_set1_epi8($x as u8 as i8))
+                )
+            };
+        }
+        const P: u32 = 60;
+        let pm = (1u64 << P) - 1;
+        let (c0, e0, f0) = (ge!(0xC0), ge!(0xE0), ge!(0xF0));
+        let valid = match plan(hi, c0, ge!(0xC2), e0, f0, ge!(0xF5), P) {
+            Ok((_, adv)) if e0 & pm == 0 => Some(adv),
+            Ok((_, adv)) => {
+                let rb = ranges_bad(
+                    eq!(0xE0),
+                    eq!(0xED),
+                    eq!(0xF0),
+                    eq!(0xF4),
+                    ge!(0xA0),
+                    ge!(0x90),
+                ) & pm;
+                (rb == 0).then_some(adv)
+            }
+            Err(_) => None,
+        };
+        match valid {
+            Some(adv) => i += adv,
+            None => return scalar::validate_from(src, i),
+        }
+    }
+    scalar::validate_from(src, i)
+}
+
+pub(crate) fn validate_avx2(src: &[u8]) -> Result<(), Utf8Error> {
+    // SAFETY: `avx2_validate_impl` keeps every load within `src`.
+    unsafe { avx2_validate_impl(src) }
 }
 
 #[target_feature(enable = "avx2")]

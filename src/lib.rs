@@ -347,6 +347,10 @@ impl Level {
         }
         Some(match self {
             Level::Scalar => scalar::validate,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Level::Sse41 => x86::validate_sse41,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Level::Avx2 => x86::validate_avx2,
             #[cfg(target_arch = "aarch64")]
             Level::Neon => aarch64::validate_neon,
             #[cfg(all(target_arch = "powerpc64", feature = "vsx"))]
@@ -462,6 +466,8 @@ fn run_validator(kernel: ValidateKernel, src: &[u8]) -> Result<&str, Utf8Error> 
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "wasm32",
+    target_arch = "x86",
+    target_arch = "x86_64",
     all(target_arch = "powerpc64", feature = "vsx")
 ))]
 const VALIDATE_DIRECT_SCALAR_BELOW: usize = 64;
@@ -474,6 +480,8 @@ const VALIDATE_DIRECT_SCALAR_BELOW: usize = 35;
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "wasm32",
+    target_arch = "x86",
+    target_arch = "x86_64",
     all(target_arch = "powerpc64", feature = "vsx"),
     all(target_arch = "riscv64", feature = "rvv")
 ))]
@@ -497,6 +505,8 @@ pub fn validate(src: &[u8]) -> Result<&str, Utf8Error> {
     #[cfg(any(
         target_arch = "aarch64",
         target_arch = "wasm32",
+        target_arch = "x86",
+        target_arch = "x86_64",
         all(target_arch = "powerpc64", feature = "vsx"),
         all(target_arch = "riscv64", feature = "rvv")
     ))]
@@ -516,6 +526,8 @@ pub fn validate_with(level: Level, src: &[u8]) -> Result<&str, Error> {
     #[cfg(any(
         target_arch = "aarch64",
         target_arch = "wasm32",
+        target_arch = "x86",
+        target_arch = "x86_64",
         all(target_arch = "powerpc64", feature = "vsx"),
         all(target_arch = "riscv64", feature = "rvv")
     ))]

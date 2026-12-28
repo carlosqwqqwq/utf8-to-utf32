@@ -31,6 +31,8 @@ flowchart TB
 
     disp["Level + active_level()<br/>detect once, cache a fn pointer"]:::teal
     vdisp["ValidateKernel dispatch<br/>separate cached fn pointer"]:::teal
+    sse_val["x86.rs<br/>SSE4.1 validation, no output"]:::green
+    avx2_val["x86.rs<br/>AVX2 validation, no output"]:::green
     neon_val["aarch64.rs<br/>NEON validation, no output"]:::green
     ppc_val["powerpc64.rs<br/>VSX validation, no output"]:::green
     wasm_val["wasm32.rs<br/>SIMD128 validation, no output"]:::green
@@ -47,6 +49,8 @@ flowchart TB
     end
 
     validate --> vdisp
+    vdisp --> sse_val
+    vdisp --> avx2_val
     vdisp --> neon_val
     vdisp --> ppc_val
     vdisp --> wasm_val
@@ -82,13 +86,13 @@ the scalar code, so the SIMD kernels do not need to know about it beyond
 passing it on.
 
 `validate` and `validate_with` use a separate `ValidateKernel`, not the
-conversion `Kernel`. NEON, VSX, wasm32 and RVV reuse their block checks
-without output; other levels use the scalar walk. Inputs below 64 bytes
-bypass dispatch for a direct scalar call on aarch64, wasm32 and powerpc64
-with the `vsx` feature; RVV uses 35 bytes. Bad blocks and tails use
-`scalar::validate_from` from the block boundary for absolute std error
-positions. Conversion kernels still require a `src.len()`-element
-destination and write whole vectors.
+conversion `Kernel`. SSE4.1, AVX2, NEON, VSX, wasm32 and RVV reuse their
+block checks without output; other levels (AVX-512) use the scalar walk.
+Inputs below 64 bytes bypass dispatch for a direct scalar call on x86,
+x86_64, aarch64, wasm32 and powerpc64 with the `vsx` feature; RVV uses 35
+bytes. Bad blocks and tails use `scalar::validate_from` from the block
+boundary for absolute std error positions. Conversion kernels still
+require a `src.len()`-element destination and write whole vectors.
 
 Explicit-level APIs (`validate_with`, `utf8_to_utf32_with`, the lossy `*_with`
 variants and `Decoder::with_level`) return `Error::Unsupported` when the
@@ -171,7 +175,7 @@ Three rules hold for all of them:
 |---|---|
 | `decode_one` | Decodes one non-ASCII character. Returns the code point and length, or `Err(Some(n))` for an invalid subpart of `n` bytes, or `Err(None)` for a valid but truncated tail. The range checks after `E0`, `ED`, `F0` and `F4` live here. |
 | `validate` | Validates without output for the public validation API, skipping ASCII runs and reporting errors through `decode_one`. |
-| `validate_from` | On aarch64, powerpc64 (`vsx` feature), wasm32 and RVV (`rvv` feature), validates a suffix and rebases `valid_up_to` to the full input for SIMD bad-block and tail fallback. |
+| `validate_from` | On x86, x86_64, aarch64, powerpc64 (`vsx` feature), wasm32 and RVV (`rvv` feature), validates a suffix and rebases `valid_up_to` to the full input for SIMD bad-block and tail fallback. |
 | `run` | Decodes characters from `i` until `i >= until`, widening 8 ASCII bytes at a time. Stops with the exact error. |
 | `step` | Resolves a decode error: strict returns it, lossy modes write U+FFFD (or the raw C1 byte) and return the position after the invalid subpart. Inlined into its callers — an outlined helper here made the per-error cost depend on register allocation around the call. |
 | `finish` | The scalar tail loop used when a kernel runs out of blocks. |
